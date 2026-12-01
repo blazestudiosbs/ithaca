@@ -84,7 +84,9 @@ Optional:
 - **A status feed from your own dashboard**: set `ITHACA_STATUS_URL` to a URL that returns
   `{"greeting": ["a line", ...], "theme": "holo", "details": {...}}` and put its read token in
   `data/etc/status_token`. Its lines join the robot's greeting, the colour theme follows it until you pick one,
-  and Claude gets a read-only `home_status` tool (a tiny MCP server) that returns `details`.
+  and Claude gets a read-only `home_status` tool (a tiny MCP server) that returns `details`. For a feed served
+  on the same machine, use `http://host.docker.internal:<port>/...`; if the host's firewall blocks containers,
+  allow just this one: `sudo ufw allow in on ithaca0 to any port <port> proto tcp`.
 
 To reach it from other devices, set `ITHACA_BIND` to a private address, for example your
 [Tailscale](https://tailscale.com) IP. Never bind it to a public address.

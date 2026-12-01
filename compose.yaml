@@ -30,7 +30,16 @@ services:
       - ${ITHACA_DATA:-./data}/home:/home/${ITHACA_USER:-dev}
       - ${ITHACA_PROJECTS:-./data/projects}:/home/${ITHACA_USER:-dev}/projects
       - ${ITHACA_DATA:-./data}/etc:/etc/ithaca
+    # The machine running the container, for a status feed served on it (e.g. http://host.docker.internal:3000/...).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     cpus: ${ITHACA_CPUS:-4}
     mem_limit: ${ITHACA_MEMORY:-4g}
     pids_limit: 2048
     restart: unless-stopped
+
+networks:
+  default:
+    driver_opts:
+      # A fixed bridge name, so a host firewall rule can let just this container reach a status feed on the host.
+      com.docker.network.bridge.name: ${ITHACA_BRIDGE:-ithaca0}
