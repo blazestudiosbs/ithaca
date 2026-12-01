@@ -13,13 +13,13 @@ what="${1:-tabs}"; width="${2:-120}"; cur="${3:-}"; path="${4:-}"
 narrow=0; [ "${width:-120}" -lt 80 ] 2>/dev/null && narrow=1
 
 declare -A gstate=([claude]=idle [local]=idle)
-curgroup=shell; curproj=""
+curgroup=shell; curproj=""; curdir=""
 rank() { case "$1" in waiting) echo 2;; working) echo 1;; *) echo 0;; esac; }
 rows=()
-while IFS='|' read -r id group proj activity _name; do
+while IFS='|' read -r id group proj activity _name dir; do
   [ -n "$id" ] || continue
-  rows+=("$id|$group|$proj|$activity")
-  [ "$id" = "$cur" ] && { curgroup="${group:-shell}"; curproj="$proj"; }
+  rows+=("$id|$group|$proj|$activity|$dir")
+  [ "$id" = "$cur" ] && { curgroup="${group:-shell}"; curproj="$proj"; curdir="$dir"; }
   case "$group" in
     claude|local)
       s="$(ad_state "$group" "$proj" "$activity")"
@@ -44,10 +44,10 @@ if [ "$what" = tabs ]; then
     out+="#[range=user|tab:$g]$style #[fg=$AD_DIM]$n$style${label:+ $label}$mark$style #[norange]#[bg=$AD_BAR,fg=$AD_LINE]│"
   done
   # Right side.
-  dir="$path"; [ -n "$curproj" ] && dir="$(ad_proj_dir "$curproj")"
+  dir="$path"; [ -n "$curproj" ] && dir="$(ad_proj_dir "$curproj")"; [ -n "$curdir" ] && dir="$curdir"
   right=""
   if [ $narrow = 0 ]; then
-    name="$(basename "${dir:-$HOME}")"; [ "$dir" = "$AD_PROJECTS" ] && name="projects"
+    name="$(basename "${dir:-$HOME}")"; [ "$dir" = "$AD_PROJECTS" ] && name="projects"; [ -n "$curproj" ] && name="$curproj"
     br="$(ad_branch "${dir:-$HOME}")"
     right+="#[fg=$AD_MUTED]$name "
     [ -n "$br" ] && right+="#[fg=$AD_CYAN] $br "
@@ -56,9 +56,14 @@ if [ "$what" = tabs ]; then
         s="$(ad_state "$curgroup" "$curproj" "$(tmux display -p -t "$cur" '#{window_activity}' 2>/dev/null)")"
         case "$s" in waiting) right+="#[fg=$AD_AMBER]◐ waiting for you ";; working) right+="#[fg=$AD_GREEN]● working ";; *) right+="#[fg=$AD_DIM]○ idle ";; esac ;;
     esac
-    if [ -n "${AGENTDECK_OLLAMA_URL:-}" ]; then
-      if [ "$(cat "$AD_STATE/laptop" 2>/dev/null)" = up ]; then right+="#[fg=$AD_GREEN]models ● "; else right+="#[fg=$AD_DIM]models ○ "; fi
-    fi
+    case "$(ad_models_state)" in
+      up) right+="#[fg=$AD_GREEN]${AGENTDECK_MODELS_LABEL:-models} ● " ;;
+      none) ;;
+      *) right+="#[fg=$AD_DIM]${AGENTDECK_MODELS_LABEL:-models} ○ " ;;
+    esac
+    # Claude's 5-hour limit, from abtop's status-line hook.
+    rl="$(jq -r 'select(.updated_at > (now - 21600)) | .five_hour.used_percentage // empty' "$HOME/.claude/abtop-rate-limits.json" 2>/dev/null)"
+    [ -n "$rl" ] && right+="#[fg=$AD_MUTED]5h $(printf '%.0f' "$rl")% "
   fi
   right+="#[fg=$AD_TEXT]$(date '+%-I:%M %p') "
   printf '%s#[align=right]%s' "$out" "$right"
@@ -70,12 +75,12 @@ out="#[bg=$AD_BG] "
 case "$curgroup" in
   claude|local)
     any=0
-    while IFS='|' read -r id group proj activity; do
+    while IFS='|' read -r id group proj activity dir; do
       [ "$group" = "$curgroup" ] || continue
       any=1
       s="$(ad_state "$group" "$proj" "$activity")"
       label="$proj"; [ $narrow = 1 ] && label="${proj:0:12}"
-      br=""; [ $narrow = 0 ] && br="$(ad_branch "$(ad_proj_dir "$proj")")"
+      br=""; [ $narrow = 0 ] && br="$(ad_branch "${dir:-$(ad_proj_dir "$proj")}")"
       if [ "$id" = "$cur" ]; then style="#[bg=$AD_SEL,fg=$AD_ACCENT2]"; else style="#[bg=$AD_BG,fg=$AD_MUTED]"; fi
       extra=""; [ "$s" = waiting ] && [ $narrow = 0 ] && extra=" #[fg=$AD_AMBER]waiting for you"
       out+="#[range=user|win:$id]$style $(dot "$s")$style $label${br:+ #[fg=$AD_DIM]⎇ $br}$extra$style #[norange]#[bg=$AD_BG] "

@@ -11,9 +11,14 @@ Watch all agents (abtop)	ad-go tab agents
 Go to the shell	ad-go tab shell
 Next project in this tab	ad-go cycle 1
 Previous project in this tab	ad-go cycle -1
+Bring this agent's work into the project	ad-merge in
+Update this agent from the project	ad-merge update
 Stop the agent in this tab	ad-go stop
 Hide or show the shortcut bar	ad-go keys
 Change the colour theme	ad-theme pick
+Refresh the home models list	ad-help models
+Slack pings on or off	ad-help pings
+How do I paste?	ad-help paste
 Open lazygit in this project	tmux new-window -c "$(tmux display -p '#{pane_current_path}')" lazygit
 Watch the server (btop)	tmux new-window btop
 Leave (everything keeps running)	tmux detach-client

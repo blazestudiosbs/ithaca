@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Small helpers the palette runs in its pop-up:  ad-help paste | models | pings
+. /opt/agentdeck/bin/ad-lib
+pause() { printf '\n  Press Enter to close.'; read -r _; }
+case "${1:-}" in
+  paste)
+    cat <<'TXT'
+
+  Pasting text into the workspace
+
+    Mac (Terminal, iTerm2)      Cmd+V
+    Windows Terminal            Ctrl+V   (or Ctrl+Shift+V)
+    Right-click                 hold Shift while right-clicking, so your terminal pastes
+                                (without Shift, the workspace's mouse support catches the click)
+
+  Alt+V in Claude Code pastes an image from the clipboard of the machine Claude runs on. Over SSH
+  that's the server, not your computer, so it won't find your screenshots; save the image into the
+  project instead and mention its path.
+TXT
+    pause ;;
+  models)
+    printf '\n  Checking your home models…\n\n  '
+    /opt/agentdeck/bin/ad-setup-local; rm -f "$AD_STATE/models"; pause ;;
+  pings)
+    if [ -f "$AD_CONF/pings-off" ]; then rm -f "$AD_CONF/pings-off"; msg="Slack pings are on."
+    else touch "$AD_CONF/pings-off"; msg="Slack pings are off."; fi
+    [ -f /etc/agentdeck/slack_webhook ] || [ -n "${AGENTDECK_SLACK_WEBHOOK:-}" ] || msg="$msg (No Slack webhook is set up, so nothing is sent either way.)"
+    printf '\n  %s\n' "$msg"; [ "$msg" = "Slack pings are on." ] && printf '  Test ping: HTTP %s\n' "$(/opt/agentdeck/bin/ad-notify test)"
+    pause ;;
+esac

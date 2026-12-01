@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Hands a small, mechanical job to the free local model (what Claude's /local command runs).
+#   ad-local "<job>"
+# Works in its own copy of the project (worktree, branch agentdeck/handoff) taken from the commit you're on,
+# runs OpenCode once with your home model, and saves what it changed as a patch for the caller to review.
+# It never commits or touches your copy: you (or Claude) apply the patch after checking it.
+set -uo pipefail
+. /opt/agentdeck/bin/ad-lib
+job="${*:-}"
+[ -n "$job" ] || { echo "Usage: ad-local \"<a small job, e.g. write tests for list_characters>\""; exit 2; }
+[ -n "${AGENTDECK_OLLAMA_URL:-}" ] || { echo "No home models set up (AGENTDECK_OLLAMA_URL), so there's nothing to hand off to."; exit 1; }
+curl -s -m 4 -o /dev/null "${AGENTDECK_OLLAMA_URL%/}/api/tags" || { echo "Your home models aren't answering (the machine running them may be asleep). Do the job yourself instead."; exit 1; }
+
+here="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "Run this inside a git project."; exit 1; }
+common="$(cd "$here" && cd "$(git rev-parse --git-common-dir)/.." && pwd)"   # the main project folder
+proj="$(basename "$common")"
+head="$(git -C "$here" rev-parse HEAD)"
+wt="$AD_WORKTREES/$proj/handoff"
+mkdir -p "$AD_WORKTREES/$proj"
+git -C "$common" worktree prune >/dev/null 2>&1
+if [ ! -d "$wt" ]; then git -C "$common" worktree add -q -B agentdeck/handoff "$wt" "$head" || exit 1
+else git -C "$wt" checkout -q -B agentdeck/handoff "$head" && git -C "$wt" reset -q --hard "$head" && git -C "$wt" clean -qfd; fi
+[ -n "$(git -C "$here" status --porcelain)" ] && echo "Note: your uncommitted changes aren't in the local model's copy; it starts from commit ${head:0:7}."
+
+model="$(python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.config/opencode/opencode.json"))).get("model",""))' 2>/dev/null)"
+echo "Handing to ${model:-the local model} in $wt …"
+prompt="$job
+
+Work only in this folder. Edit the files the job needs and nothing else. Don't commit, push or install anything. When done, say in two or three sentences what you changed."
+start=$(date +%s)
+out="$(cd "$wt" && timeout "${AGENTDECK_LOCAL_TIMEOUT:-900}" opencode run --auto --archived ${model:+--model "$model"} "$prompt" < /dev/null 2>&1)"
+code=$?
+git -C "$wt" add -A
+patch="$AD_STATE/handoff-$proj-$(date +%Y%m%d-%H%M%S).patch"
+git -C "$wt" diff --cached --binary > "$patch"
+echo "Finished in $(( $(date +%s) - start ))s$([ $code = 124 ] && echo ' (stopped at the time limit)')."
+echo "--- What the local model said (last lines):"
+printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -v '^\s*$' | tail -n 15
+if [ -s "$patch" ]; then
+  echo "--- Changed files:"; git -C "$wt" diff --cached --stat | sed 's/^/  /'
+  echo "--- Patch: $patch"
+  echo "Review it (cat the patch), then apply it here with:  git apply \"$patch\"   (check first: git apply --check)"
+else
+  rm -f "$patch"; echo "--- It made no changes."
+fi

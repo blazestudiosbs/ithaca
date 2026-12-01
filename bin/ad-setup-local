@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Points OpenCode (the Local AI tab) at your own Ollama models, and only those.
+
+Reads AGENTDECK_OLLAMA_URL, asks Ollama which models it has and the context each was given (num_ctx), and
+merges an "ollama" provider into ~/.config/opencode/opencode.json, with OpenCode's own hosted models switched
+off, so the Local AI tab can never reach a paid or remote model. Everything else in that file is kept.
+AGENTDECK_LOCAL_MODEL / AGENTDECK_LOCAL_SMALL_MODEL choose the default and the quick model.
+Without AGENTDECK_OLLAMA_URL, or when Ollama doesn't answer, nothing is changed.
+"""
+import json
+import os
+import re
+import sys
+import urllib.request
+
+url = os.environ.get("AGENTDECK_OLLAMA_URL", "").rstrip("/")
+if not url:
+    print("AGENTDECK_OLLAMA_URL isn't set; the Local AI tab keeps OpenCode's own settings.")
+    sys.exit(0)
+
+
+def call(path, body=None):
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode() if body else None,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.load(r)
+
+
+try:
+    tags = call("/api/tags").get("models", [])
+except Exception as exc:  # noqa: BLE001  laptop asleep, network down
+    print(f"Your models at {url} didn't answer ({type(exc).__name__}); nothing changed.")
+    sys.exit(0)
+
+models, sizes = {}, {}
+for m in tags:
+    name = m.get("name", "")
+    if not name or "embed" in name.lower():
+        continue
+    ctx = 8192
+    try:
+        params = call("/api/show", {"model": name}).get("parameters", "") or ""
+        found = re.search(r"num_ctx\s+(\d+)", params)
+        if found:
+            ctx = int(found.group(1))
+    except Exception:  # noqa: BLE001
+        pass
+    models[name] = {"name": name, "limit": {"context": ctx, "output": min(4096, max(1024, ctx // 4))}}
+    sizes[name] = m.get("size", 0)
+if not models:
+    print("Ollama has no chat models yet; nothing changed.")
+    sys.exit(0)
+
+prefer = [os.environ.get("AGENTDECK_LOCAL_MODEL", ""), "qwen3.5:9b", "coder-evolved:latest", "qwen2.5-coder:7b", "qwen3:8b"]
+default = next((p for p in prefer if p in models), max(models, key=lambda n: sizes[n]))
+small = os.environ.get("AGENTDECK_LOCAL_SMALL_MODEL", "")
+if small not in models:
+    small = min(models, key=lambda n: sizes[n])
+
+path = os.path.expanduser("~/.config/opencode/opencode.json")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    with open(path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except (OSError, ValueError):
+    cfg = {"$schema": "https://opencode.ai/config.json"}
+cfg["autoupdate"] = False
+cfg["enabled_providers"] = ["ollama"]
+cfg["disabled_providers"] = sorted(set(cfg.get("disabled_providers", [])) | {"opencode"})
+cfg["model"] = f"ollama/{default}"
+cfg["small_model"] = f"ollama/{small}"
+cfg.setdefault("provider", {})["ollama"] = {
+    "npm": "@ai-sdk/openai-compatible", "name": "Home models",
+    "options": {"baseURL": f"{url}/v1"}, "models": models,
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+os.replace(tmp, path)
+print(f"Local AI uses {len(models)} home model(s); default {default}, quick {small}.")

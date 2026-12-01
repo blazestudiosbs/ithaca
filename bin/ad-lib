@@ -4,6 +4,9 @@
 # Windows carry two tmux options: @ad_group (claude, local, sidecar, agents, shell) and, for agents, @ad_proj
 # (the project folder's name). Tabs in the top bar are groups; the chips under them are the windows in a group.
 
+# Settings from the container's environment (SSH sessions start without them).
+# shellcheck source=/dev/null
+[ -f /run/agentdeck/env ] && . /run/agentdeck/env
 AD_HOME=/opt/agentdeck
 AD_SESSION="${AGENTDECK_SESSION:-main}"
 AD_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agentdeck"
@@ -19,9 +22,9 @@ ad_load_theme() {
   . "$AD_HOME/themes/$t.sh"
 }
 
-# One line per window: id|group|project|activity|name
+# One line per window: id|group|project|activity|name|folder (folder: where the agent works, its worktree)
 ad_windows() {
-  tmux list-windows -t "=$AD_SESSION" -F '#{window_id}|#{@ad_group}|#{@ad_proj}|#{window_activity}|#{window_name}' 2>/dev/null
+  tmux list-windows -t "=$AD_SESSION" -F '#{window_id}|#{@ad_group}|#{@ad_proj}|#{window_activity}|#{window_name}|#{@ad_dir}' 2>/dev/null
 }
 
 ad_state_file() { printf '%s/%s__%s.state' "$AD_STATE" "$1" "$(printf '%s' "$2" | tr '/:' '__')"; }
@@ -44,6 +47,38 @@ ad_state() {
 ad_proj_dir() { if [ -n "${1:-}" ] && [ -d "$AD_PROJECTS/$1" ]; then echo "$AD_PROJECTS/$1"; else echo "$AD_PROJECTS"; fi; }
 
 ad_branch() { git -C "$1" branch --show-current 2>/dev/null; }
+
+# Worktrees: each agent works in its own copy of the project, on its own branch (agentdeck/<agent>), so two
+# agents never edit the same files. They live next to your projects, in a hidden folder, so the paths are
+# the same inside and outside the container. AGENTDECK_WORKTREES=off makes agents work in the project itself.
+AD_WORKTREES="$AD_PROJECTS/.agentdeck-worktrees"
+ad_is_repo_root() { # a git repository with at least one commit, whose top folder is this folder
+  [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$1" ] && git -C "$1" rev-parse -q --verify HEAD >/dev/null 2>&1
+}
+ad_worktree() { # project agent -> the folder the agent should work in (creates the worktree when needed)
+  local proj="$1" agent="$2" main="$AD_PROJECTS/$1" wt="$AD_WORKTREES/$1/$2" branch="agentdeck/$2"
+  if [ "${AGENTDECK_WORKTREES:-on}" = off ] || ! ad_is_repo_root "$main"; then echo "$main"; return; fi
+  if [ -d "$wt" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then echo "$wt"; return; fi
+  mkdir -p "$AD_WORKTREES/$1"
+  git -C "$main" worktree prune >/dev/null 2>&1
+  if git -C "$main" show-ref -q --verify "refs/heads/$branch"; then
+    git -C "$main" worktree add -q "$wt" "$branch" >/dev/null 2>&1 || { echo "$main"; return; }
+  else
+    git -C "$main" worktree add -q -b "$branch" "$wt" HEAD >/dev/null 2>&1 || { echo "$main"; return; }
+  fi
+  echo "$wt"
+}
+
+# Home models (Ollama): whether they answer, checked at most every 30 s in the background.
+ad_models_state() {
+  [ -n "${AGENTDECK_OLLAMA_URL:-}" ] || { echo none; return; }
+  local f="$AD_STATE/models"
+  if [ ! -f "$f" ] || [ $(( $(date +%s) - $(stat -c %Y "$f") )) -gt 30 ]; then
+    touch "$f"
+    ( if curl -s -m 4 -o /dev/null "${AGENTDECK_OLLAMA_URL%/}/api/tags"; then echo up; else echo down; fi > "$f.tmp" && mv "$f.tmp" "$f" ) >/dev/null 2>&1 &
+  fi
+  cat "$f" 2>/dev/null || echo down
+}
 
 ad_refresh() {
   tmux list-clients -F '#{client_name}' 2>/dev/null | while read -r c; do tmux refresh-client -S -t "$c" 2>/dev/null; done

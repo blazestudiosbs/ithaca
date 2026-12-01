@@ -6,6 +6,7 @@
 #   ad-go click <range> [client]                             a click on the top bar
 #   ad-go remember                                           note the last window of each tab (tmux hook)
 #   ad-go save                                               write the open projects, for after a restart
+#   ad-go forget <claude|local> <project>                    drop a project you closed from that list
 #   ad-go stop                                               close the agent in front
 #   ad-go keys                                               hide or show the shortcut bar
 set -uo pipefail
@@ -62,9 +63,10 @@ case "${1:-}" in
     fi
     id="$(find_window "$group" "$proj")"
     if [ -z "$id" ]; then
-      id=$(tmux new-window -d -P -F '#{window_id}' -t "=$AD_SESSION:" -n "$proj" -c "$AD_PROJECTS/$proj" \
+      dir="$(ad_worktree "$proj" "$group")"    # its own copy of the project, on branch agentdeck/<agent>
+      id=$(tmux new-window -d -P -F '#{window_id}' -t "=$AD_SESSION:" -n "$proj" -c "$dir" \
            "/opt/agentdeck/bin/ad-run $group $restore")
-      mark "$id" "$group" "$proj"
+      mark "$id" "$group" "$proj"; tmux set -w -t "$id" @ad_dir "$dir"
       "$0" save
     fi
     [ "$restore" = restore ] || tmux select-window -t "$id" ;;
@@ -90,14 +92,18 @@ case "${1:-}" in
     IFS='|' read -r cid cgroup cproj < <(current)
     case "$cgroup" in claude|local) tmux set -q -t "=$AD_SESSION" "@ad_last_$cgroup" "$cid"; [ -n "$cproj" ] && echo "$cproj" > "$AD_STATE/last_project" ;; esac ;;
 
-  save)
-    ad_windows | awk -F'|' '($2=="claude" || $2=="local") && $3!="" {print $2, $3}' > "$AD_STATE/layout.tmp" \
-      && mv "$AD_STATE/layout.tmp" "$AD_STATE/layout" ;;
+  save)   # what's open now, plus anything saved earlier that's still starting up
+    { cat "$AD_STATE/layout" 2>/dev/null; ad_windows | awk -F'|' '($2=="claude" || $2=="local") && $3!="" {print $2, $3}'; } \
+      | awk 'NF==2 && !seen[$0]++' > "$AD_STATE/layout.tmp" && mv "$AD_STATE/layout.tmp" "$AD_STATE/layout" ;;
+
+  forget)
+    [ -f "$AD_STATE/layout" ] && grep -vxF "${2:-} ${3:-}" "$AD_STATE/layout" > "$AD_STATE/layout.tmp"
+    mv -f "$AD_STATE/layout.tmp" "$AD_STATE/layout" 2>/dev/null; rm -f "$(ad_state_file "${2:-}" "${3:-}")" ;;
 
   stop)
     IFS='|' read -r cid cgroup cproj < <(current)
     case "$cgroup" in
-      claude|local) tmux kill-window -t "$cid"; rm -f "$(ad_state_file "$cgroup" "$cproj")"; "$0" save ;;
+      claude|local) "$0" forget "$cgroup" "$cproj"; tmux kill-window -t "$cid" ;;
       *) tmux display-message "Nothing to stop here: switch to a Claude or Local AI tab first." ;;
     esac ;;
 

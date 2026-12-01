@@ -17,6 +17,13 @@ services:
       TZ: ${TZ:-Etc/UTC}
       AGENTDECK_NAME: ${AGENTDECK_NAME:-}
       AGENTDECK_THEME: ${AGENTDECK_THEME:-holo}
+      # Your own models for the Local AI tab and /local (an Ollama server); leave empty to skip.
+      AGENTDECK_OLLAMA_URL: ${AGENTDECK_OLLAMA_URL:-}
+      AGENTDECK_LOCAL_MODEL: ${AGENTDECK_LOCAL_MODEL:-}
+      AGENTDECK_LOCAL_SMALL_MODEL: ${AGENTDECK_LOCAL_SMALL_MODEL:-}
+      AGENTDECK_MODELS_LABEL: ${AGENTDECK_MODELS_LABEL:-models}
+      AGENTDECK_WORKTREES: ${AGENTDECK_WORKTREES:-on}
+      AGENTDECK_PING_AFTER: ${AGENTDECK_PING_AFTER:-120}
     volumes:
       - ${AGENTDECK_DATA:-./data}/home:/home/${AGENTDECK_USER:-dev}
       - ${AGENTDECK_PROJECTS:-./data/projects}:/home/${AGENTDECK_USER:-dev}/projects

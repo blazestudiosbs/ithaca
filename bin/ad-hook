@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# Called by Claude Code's hooks to report what an agent is doing: working, waiting (for you) or idle.
-# Writes a small state file the top bar reads, then redraws the bar. Never blocks Claude: always exits 0.
+# Called by Claude Code's hooks with the event: prompt, tool, waiting, idle (a turn ended), start or gone.
+# Writes the agent's state (working / waiting / idle) for the top bar, times each turn, sends Slack pings
+# (ad-notify) and redraws the bar. Never blocks Claude: it always exits 0 quickly.
 . /opt/agentdeck/bin/ad-lib
-state="${1:-idle}"
+event="${1:-idle}"
 cat >/dev/null 2>&1 || true   # Claude sends event details on stdin; not needed here
 [ -n "${TMUX_PANE:-}" ] || exit 0
 IFS='|' read -r group proj < <(tmux display -p -t "$TMUX_PANE" '#{@ad_group}|#{@ad_proj}' 2>/dev/null)
 [ "${group:-}" = claude ] && [ -n "${proj:-}" ] || exit 0
-f="$(ad_state_file claude "$proj")"
-if [ "$state" = gone ]; then rm -f "$f"; else echo "$state" > "$f"; fi
+f="$(ad_state_file claude "$proj")"; t="${f%.state}.turn"
+case "$event" in
+  prompt)  echo working > "$f"; date +%s > "$t" ;;
+  tool)    echo working > "$f" ;;
+  waiting) echo waiting > "$f"; /opt/agentdeck/bin/ad-notify waiting claude "$proj" >/dev/null 2>&1 & ;;
+  idle)
+    echo idle > "$f"
+    if [ -f "$t" ] && [ $(( $(date +%s) - $(cat "$t") )) -ge "${AGENTDECK_PING_AFTER:-120}" ]; then
+      /opt/agentdeck/bin/ad-notify finished claude "$proj" "$(( $(date +%s) - $(cat "$t") ))" >/dev/null 2>&1 &
+    fi
+    rm -f "$t" ;;
+  start)   echo idle > "$f" ;;
+  gone)    rm -f "$f" "$t" ;;
+esac
 ad_refresh
 exit 0

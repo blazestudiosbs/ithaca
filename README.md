@@ -21,7 +21,7 @@ laptop to desktop to phone.
 | Tab | What it is |
 | --- | --- |
 | **1 Claude** | [Claude Code](https://docs.claude.com/en/docs/claude-code), one conversation per project. Its own hooks report whether it's working, waiting for you or idle. |
-| **2 Local AI** | [OpenCode](https://github.com/anomalyco/opencode), for a coding assistant on your own models. |
+| **2 Local AI** | [OpenCode](https://github.com/anomalyco/opencode) on your own [Ollama](https://ollama.com) models only, so it's free and private. If the machine running them is asleep, the tab waits and says so. |
 | **3 Sidecar** | [Sidecar](https://github.com/marcus/sidecar): git diffs, files and conversations for the project you're in. It follows the project you're working on. |
 | **4 Agents** | [abtop](https://github.com/graykode/abtop): every agent with its tokens, context, processes and ports. Enter jumps to one. |
 | **5 Shell** | zsh with a two-line [Starship](https://starship.rs) prompt, fzf, zoxide, eza, bat, [lazygit](https://github.com/jesseduffield/lazygit) and btop. |
@@ -30,6 +30,16 @@ laptop to desktop to phone.
   the top bar lists what's open in the current tab, with a dot for working (●), waiting for you (◐) or idle (○).
 - **The robot** in the top-left corner sums it up: ◕‿◕ something's working, ◕?◕ something's waiting for you,
   –‿– all resting. A bigger one greets you in the Shell tab.
+- **Separate copies**: each agent works in its own [git worktree](https://git-scm.com/docs/git-worktree) on its own
+  branch (`agentdeck/claude`, `agentdeck/local`), so two agents never edit the same files. Alt+K → *Bring this
+  agent's work into the project* merges it (never over uncommitted work, backing out on conflicts); *Update this
+  agent from the project* brings it up to date.
+- **/local in Claude** hands a small, mechanical job to your free local model in a separate copy and gives Claude
+  the result as a patch to review and apply.
+- **Safety lists for Claude**: everyday read-only commands run without asking; `git push`, `rm -rf`, hard resets,
+  `docker` and `curl` always ask; `sudo`, force-pushes and reading `.env` or key files never run. Added to your
+  own lists, never replacing them.
+- **Slack pings** when an agent is waiting for you, or finishes a turn that took more than two minutes.
 - **Restarts**: what was open comes back, each agent continuing its last conversation.
 - **Phones**: under 80 columns the bars shrink to numbers and icons.
 - **Themes**: holo, ocean, rose, emerald, graphite (`ad-theme pick`, or Alt+K → Change the colour theme).
@@ -59,8 +69,15 @@ docker compose up -d --build
 ssh -p 2222 <AGENTDECK_USER>@localhost
 ```
 
-The first start installs Claude Code into the workspace's home folder; run `claude` once to sign in. Your
-claude.ai account's plugins, skills and connectors come with it.
+The first start installs Claude Code into the workspace's home folder; the Claude tab walks you through signing
+in (paste the code with Cmd+V on a Mac, Ctrl+V in Windows Terminal). Your claude.ai account's plugins, skills and
+connectors come with it.
+
+Optional:
+- **Your own models**: set `AGENTDECK_OLLAMA_URL` to an Ollama server. Local AI and `/local` then use only
+  those models; OpenCode's hosted models are switched off.
+- **Slack pings**: put a Slack incoming-webhook URL in `data/etc/slack_webhook`. It's read from that private file
+  and never shown or logged.
 
 To reach it from other devices, set `AGENTDECK_BIND` to a private address, for example your
 [Tailscale](https://tailscale.com) IP. Never bind it to a public address.

@@ -4,6 +4,13 @@ set -euo pipefail
 user="${AGENTDECK_USER:-dev}"
 home="/home/$user"
 
+# SSH logins start with a clean environment, so hand the agentdeck settings (and the time zone) to every
+# agentdeck script through a small file. Secrets don't go here: the Slack webhook is read from its own file.
+mkdir -p /run/agentdeck
+{ for v in $(compgen -e | grep -E '^(AGENTDECK_[A-Z_]+|TZ)$' | grep -v SLACK); do printf 'export %s=%q\n' "$v" "${!v}"; done; } > /run/agentdeck/env
+chmod 644 /run/agentdeck/env
+[ -f /etc/agentdeck/slack_webhook ] && chown "$user:$user" /etc/agentdeck/slack_webhook && chmod 600 /etc/agentdeck/slack_webhook
+
 # Host key: made once and kept in /etc/agentdeck (a mounted folder), so the fingerprint your machines trust
 # survives rebuilds.
 mkdir -p /etc/agentdeck/hostkeys
@@ -29,7 +36,9 @@ chown "$user:$user" "$home" "$home/.zshrc" "$home/.tmux.conf" "$home/.cache" "$h
 if [ ! -x "$home/.local/bin/claude" ]; then
   as_user 'curl -fsSL https://claude.ai/install.sh | bash' > /var/log/claude-install.log 2>&1 || true
 fi
-as_user '/opt/agentdeck/bin/ad-setup-claude' > /var/log/agentdeck-setup.log 2>&1 || true
+as_user '. /run/agentdeck/env; /opt/agentdeck/bin/ad-setup-claude' > /var/log/agentdeck-setup.log 2>&1 || true
+# Local AI: point OpenCode at your own models (AGENTDECK_OLLAMA_URL), if they answer.
+as_user '. /run/agentdeck/env; /opt/agentdeck/bin/ad-setup-local' >> /var/log/agentdeck-setup.log 2>&1 || true
 
 # Sidecar: open on its Git view (td, its first view, is a separate tool most people won't have) and show
 # Claude conversations. Only when you have no Sidecar settings yet.

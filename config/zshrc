@@ -6,6 +6,7 @@ if [[ -o interactive && -n "$SSH_TTY" && -z "$TMUX" && -z "$NO_TMUX" ]] && comma
   exec /opt/agentdeck/bin/ad-attach
 fi
 
+[ -f /run/agentdeck/env ] && . /run/agentdeck/env   # agentdeck settings and time zone
 export LANG=en_US.UTF-8 EDITOR=nano PAGER=less COLORTERM=truecolor
 export PATH="$HOME/.local/bin:$PATH"
 export STARSHIP_CONFIG=/opt/agentdeck/config/starship.toml
