@@ -8,16 +8,20 @@ a free local AI, Sidecar, an agent monitor and your shell; a shortcut bar along 
 that work right there. It runs in a container and you reach it over SSH, so the same session follows you from
 laptop to desktop to phone.
 
-```
- ◕‿◕ main  1 Claude ●│ 2 Local AI │ 3 Sidecar │ 4 Agents │ 5 Shell │      my-app  main ● working 9:41 PM
-  ● my-app ⎇ main   ◐ api ⎇ fix-auth waiting for you   + project  Alt+P
- ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
- │                                                                                                  │
- │                                   Claude Code, full screen                                       │
- │                                                                                                  │
- └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- Alt K menu  Alt 1-5 tabs  Alt P project  Alt ←→ switch │ Esc stop  Shift Tab auto-accept  /resume …
-```
+![Ithaca: tabs across the top, Claude Code in the middle, the shortcut bar along the bottom](docs/screenshots/claude.png)
+
+| | |
+| --- | --- |
+| ![The project picker (Alt+P)](docs/screenshots/picker.png) | ![The command palette (Alt+K)](docs/screenshots/palette.png) |
+| **Project picker** (Alt+P): branch, changes, what's running, last activity | **Command palette** (Alt+K): type what you want to do |
+| ![Sidecar showing a diff](docs/screenshots/sidecar.png) | ![The robot's greeting in the Shell tab](docs/screenshots/shell.png) |
+| **Sidecar** follows the project you're working on | **The robot** greets you with what's working and what's waiting |
+
+<img src="docs/screenshots/phone.png" alt="The phone layout: numbered tabs and a compact shortcut bar" width="360" align="right">
+
+On a phone (under 80 columns) the tabs shrink to numbers and the shortcut bar keeps only the essentials.
+The screenshots use made-up demo projects; Claude Code is on its first-run screen.
+<br clear="right">
 
 ## What's in it
 
@@ -65,7 +69,7 @@ Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's sett
 You need Docker with Compose.
 
 ```sh
-git clone <this repo> ithaca && cd ithaca
+git clone https://github.com/blazestudiosbs/ithaca.git && cd ithaca
 cp .env.example .env        # set ITHACA_USER, ITHACA_UID (id -u) and ITHACA_PROJECTS
 mkdir -p data/etc && cat ~/.ssh/id_ed25519.pub > data/etc/authorized_keys
 docker compose up -d --build
