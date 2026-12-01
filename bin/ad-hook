@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Called by Claude Code's hooks to report what an agent is doing: working, waiting (for you) or idle.
+# Writes a small state file the top bar reads, then redraws the bar. Never blocks Claude: always exits 0.
+. /opt/agentdeck/bin/ad-lib
+state="${1:-idle}"
+cat >/dev/null 2>&1 || true   # Claude sends event details on stdin; not needed here
+[ -n "${TMUX_PANE:-}" ] || exit 0
+IFS='|' read -r group proj < <(tmux display -p -t "$TMUX_PANE" '#{@ad_group}|#{@ad_proj}' 2>/dev/null)
+[ "${group:-}" = claude ] && [ -n "${proj:-}" ] || exit 0
+f="$(ad_state_file claude "$proj")"
+if [ "$state" = gone ]; then rm -f "$f"; else echo "$state" > "$f"; fi
+ad_refresh
+exit 0

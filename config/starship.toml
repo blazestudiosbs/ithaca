@@ -1,0 +1,66 @@
+# agentdeck prompt: two lines in the Holo colours.
+#   ╭─ agentdeck ~/projects/homeserver-d-d-hub  main +2 ?1  3.12 took 4s
+#   ╰─❯
+# The icons need a Nerd Font on the machine you connect from (JetBrainsMono Nerd Font).
+"$schema" = "https://starship.rs/config-schema.json"
+add_newline = true
+command_timeout = 800
+format = """
+[╭─](#3a4a72) $hostname$directory$git_branch$git_state$git_status$python$nodejs$cmd_duration$status
+[╰─](#3a4a72)$character"""
+
+[hostname]
+ssh_only = false
+format = "[$hostname](#5b8cff) "
+
+[directory]
+style = "bold #38e1ff"
+truncation_length = 4
+truncate_to_repo = false
+truncation_symbol = "…/"
+read_only = " "
+format = "[$path]($style)[$read_only]($read_only_style) "
+
+[git_branch]
+symbol = " "
+style = "bold #b9a8ff"
+format = "[$symbol$branch]($style) "
+
+[git_state]
+style = "bold #fbbf24"
+
+[git_status]
+style = "#f472b6"
+format = "([$all_status$ahead_behind]($style) )"
+modified = "!${count}"
+staged = "+${count}"
+untracked = "?${count}"
+deleted = "✘${count}"
+ahead = "⇡${count}"
+behind = "⇣${count}"
+diverged = "⇕⇡${ahead_count}⇣${behind_count}"
+
+[python]
+symbol = " "
+style = "#fbbf24"
+format = "[${symbol}${version}( \\($virtualenv\\))]($style) "
+
+[nodejs]
+symbol = " "
+style = "#34d399"
+format = "[$symbol$version]($style) "
+
+[cmd_duration]
+min_time = 2000
+style = "#94a6c4"
+format = "took [$duration]($style) "
+
+[status]
+disabled = false
+symbol = "✗ "
+style = "bold #f43f5e"
+format = "[$symbol$status]($style) "
+
+[character]
+success_symbol = "[❯](bold #8b7cf6)"
+error_symbol = "[❯](bold #f43f5e)"

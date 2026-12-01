@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Moving around the workspace.
+#   ad-go tab <claude|local|sidecar|agents|shell> [client]   show a tab (opens the picker if an agent tab is empty)
+#   ad-go open <claude|local|sidecar> <project> [restore]    open a project in a tab, or jump to it if it's there
+#   ad-go cycle <1|-1>                                       next / previous project in the current tab
+#   ad-go click <range> [client]                             a click on the top bar
+#   ad-go remember                                           note the last window of each tab (tmux hook)
+#   ad-go save                                               write the open projects, for after a restart
+#   ad-go stop                                               close the agent in front
+#   ad-go keys                                               hide or show the shortcut bar
+set -uo pipefail
+. /opt/agentdeck/bin/ad-lib
+
+find_window() { # group [project] -> window id
+  ad_windows | awk -F'|' -v g="$1" -v p="${2:-}" '$2==g && (p=="" || $3==p) {print $1; exit}'
+}
+current() { tmux display -p -t "=$AD_SESSION:" '#{window_id}|#{@ad_group}|#{@ad_proj}'; }
+picker() { # group client
+  local c=(); [ -n "${2:-}" ] && c=(-c "$2")
+  tmux display-popup "${c[@]}" -E -w 90% -h 75% -T " Projects " "/opt/agentdeck/bin/ad-pick $1"
+}
+mark() { tmux set -w -t "$1" @ad_group "$2"; [ -n "${3:-}" ] && tmux set -w -t "$1" @ad_proj "$3"; return 0; }
+
+make_fixed() { # group -> window id
+  local id
+  case "$1" in
+    agents)  id=$(tmux new-window -d -P -F '#{window_id}' -t "=$AD_SESSION:" -n agents abtop) ;;
+    sidecar) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$AD_SESSION:" -n sidecar -c "$(ad_proj_dir "$(cat "$AD_STATE/last_project" 2>/dev/null)")" sidecar) ;;
+    *)       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$AD_SESSION:" -n shell -e AD_GREET=1) ;;
+  esac
+  mark "$id" "$1"; echo "$id"
+}
+
+case "${1:-}" in
+  tab)
+    group="${2:-shell}"; client="${3:-}"
+    case "$group" in
+      claude|local)
+        last="$(tmux show -qv -t "=$AD_SESSION" "@ad_last_$group")"
+        if [ -n "$last" ] && tmux list-windows -t "=$AD_SESSION" -F '#{window_id}' | grep -qx "$last"; then tmux select-window -t "$last"
+        elif id="$(find_window "$group")" && [ -n "$id" ]; then tmux select-window -t "$id"
+        else picker "$group" "$client"; fi ;;
+      *)
+        id="$(find_window "$group")"; [ -n "$id" ] || id="$(make_fixed "$group")"
+        if [ "$group" = sidecar ]; then   # Sidecar follows the project you're working on
+          last="$(cat "$AD_STATE/last_project" 2>/dev/null)"
+          if [ -n "$last" ] && [ -d "$AD_PROJECTS/$last" ] && [ "$(tmux show -wqv -t "$id" @ad_proj)" != "$last" ]; then
+            tmux respawn-window -k -t "$id" -c "$AD_PROJECTS/$last" sidecar; tmux set -w -t "$id" @ad_proj "$last"
+          fi
+        fi
+        tmux select-window -t "$id" ;;
+    esac ;;
+
+  open)
+    group="${2:-claude}"; proj="${3:-}"; restore="${4:-}"
+    [ -n "$proj" ] && [ -d "$AD_PROJECTS/$proj" ] || { tmux display-message "No project called '$proj'"; exit 1; }
+    echo "$proj" > "$AD_STATE/last_project"
+    if [ "$group" = sidecar ]; then
+      id="$(find_window sidecar)"; [ -n "$id" ] || id="$(make_fixed sidecar)"
+      tmux respawn-window -k -t "$id" -c "$AD_PROJECTS/$proj" sidecar; tmux set -w -t "$id" @ad_proj "$proj"
+      tmux select-window -t "$id"; exit 0
+    fi
+    id="$(find_window "$group" "$proj")"
+    if [ -z "$id" ]; then
+      id=$(tmux new-window -d -P -F '#{window_id}' -t "=$AD_SESSION:" -n "$proj" -c "$AD_PROJECTS/$proj" \
+           "/opt/agentdeck/bin/ad-run $group $restore")
+      mark "$id" "$group" "$proj"
+      "$0" save
+    fi
+    [ "$restore" = restore ] || tmux select-window -t "$id" ;;
+
+  cycle)
+    IFS='|' read -r cid cgroup _ < <(current)
+    case "$cgroup" in claude|local) ;; *) exit 0 ;; esac
+    mapfile -t ids < <(ad_windows | awk -F'|' -v g="$cgroup" '$2==g {print $3 "|" $1}' | sort | cut -d'|' -f2)
+    [ "${#ids[@]}" -gt 1 ] || exit 0
+    for i in "${!ids[@]}"; do [ "${ids[$i]}" = "$cid" ] && break; done
+    n=$(( (i + ${2:-1} + ${#ids[@]}) % ${#ids[@]} ))
+    tmux select-window -t "${ids[$n]}" ;;
+
+  click)
+    range="${2:-}"; client="${3:-}"
+    case "$range" in
+      tab:*)  "$0" tab "${range#tab:}" "$client" ;;
+      win:*)  tmux select-window -t "${range#win:}" ;;
+      pick:*) picker "${range#pick:}" "$client" ;;
+    esac ;;
+
+  remember)
+    IFS='|' read -r cid cgroup cproj < <(current)
+    case "$cgroup" in claude|local) tmux set -q -t "=$AD_SESSION" "@ad_last_$cgroup" "$cid"; [ -n "$cproj" ] && echo "$cproj" > "$AD_STATE/last_project" ;; esac ;;
+
+  save)
+    ad_windows | awk -F'|' '($2=="claude" || $2=="local") && $3!="" {print $2, $3}' > "$AD_STATE/layout.tmp" \
+      && mv "$AD_STATE/layout.tmp" "$AD_STATE/layout" ;;
+
+  stop)
+    IFS='|' read -r cid cgroup cproj < <(current)
+    case "$cgroup" in
+      claude|local) tmux kill-window -t "$cid"; rm -f "$(ad_state_file "$cgroup" "$cproj")"; "$0" save ;;
+      *) tmux display-message "Nothing to stop here: switch to a Claude or Local AI tab first." ;;
+    esac ;;
+
+  keys)
+    if [ "$(tmux show -gv pane-border-status)" = off ]; then tmux set -g pane-border-status bottom; else tmux set -g pane-border-status off; fi ;;
+
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
+ad_refresh

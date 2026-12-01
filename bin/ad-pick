@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# The project picker (Alt+P): every folder in your projects folder, with its branch, uncommitted changes,
+# what's running there and when it was last worked on. Type to filter.
+#   Enter   open in the tab you came from (Claude unless you came from Local AI)
+#   Ctrl+L  open in Local AI       Ctrl+O  open in Claude       Ctrl+S  show it in Sidecar
+set -uo pipefail
+. /opt/agentdeck/bin/ad-lib
+ad_load_theme
+default="${1:-claude}"; case "$default" in claude|local) ;; *) default=claude ;; esac
+
+declare -A running
+while IFS='|' read -r _ group proj _ _; do
+  case "$group" in claude) running[$proj]+="● Claude ";; local) running[$proj]+="● Local ";; esac
+done < <(ad_windows)
+
+# Pad by characters, not bytes, so columns with symbols (●, ⎇) stay lined up.
+pad() { local s="$1" w="$2"; s="${s:0:$w}"; printf '%s%*s' "$s" $(( w - ${#s} + 1 )) ''; }
+
+list() {
+  for d in "$AD_PROJECTS"/*/; do
+    d="${d%/}"; name="$(basename "$d")"
+    case "$name" in .*|*-worktrees) continue ;; esac
+    if git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+      br="$(ad_branch "$d")"; ch="$(git -C "$d" status --porcelain 2>/dev/null | wc -l)"
+      when="$(git -C "$d" log -1 --format=%cr 2>/dev/null)"; ts="$(git -C "$d" log -1 --format=%ct 2>/dev/null)"
+    else
+      br="—"; ch=0; when="$(date -r "$d" '+%b %-d')"; ts="$(stat -c %Y "$d")"
+    fi
+    [ "$ch" = 0 ] && ch="—"
+    printf '%s\t%s\t%s%s%s%s%s\n' "${ts:-0}" "$name" "$(pad "$name" 28)" "$(pad "$br" 18)" "$(pad "$ch" 7)" "$(pad "${running[$name]:-}" 17)" "$when"
+  done | sort -rn | cut -f2-
+}
+
+out="$(list | fzf --ansi --delimiter='\t' --with-nth=2 --no-sort --reverse --border=none \
+  --header="Enter: open in $([ "$default" = local ] && echo 'Local AI' || echo Claude) · Ctrl+O: Claude · Ctrl+L: Local AI · Ctrl+S: Sidecar · Esc: close" \
+  --prompt='project › ' --expect=ctrl-l,ctrl-o,ctrl-s \
+  --color="bg:$AD_BG,bg+:$AD_SEL,fg:$AD_TEXT,fg+:$AD_ACCENT2,hl:$AD_CYAN,hl+:$AD_CYAN,header:$AD_DIM,prompt:$AD_ACCENT2,pointer:$AD_ACCENT,info:$AD_DIM,border:$AD_LINE")" || exit 0
+key="$(head -1 <<<"$out")"; proj="$(sed -n 2p <<<"$out" | cut -f1)"
+[ -n "$proj" ] || exit 0
+case "$key" in
+  ctrl-l) target=local ;; ctrl-o) target=claude ;; ctrl-s) target=sidecar ;; *) target="$default" ;;
+esac
+exec /opt/agentdeck/bin/ad-go open "$target" "$proj"

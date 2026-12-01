@@ -1,0 +1,74 @@
+# agentdeck shell settings (managed: they update with the image). Add your own in ~/.zshrc.local.
+
+# Every interactive SSH login joins the workspace (tabs, agents, projects), building it if needed.
+# Set NO_TMUX=1 to skip it for one login, e.g. `ssh -t agentdeck NO_TMUX=1 zsh`.
+if [[ -o interactive && -n "$SSH_TTY" && -z "$TMUX" && -z "$NO_TMUX" ]] && command -v tmux >/dev/null; then
+  exec /opt/agentdeck/bin/ad-attach
+fi
+
+export LANG=en_US.UTF-8 EDITOR=nano PAGER=less COLORTERM=truecolor
+export PATH="$HOME/.local/bin:$PATH"
+export STARSHIP_CONFIG=/opt/agentdeck/config/starship.toml
+export PATH="/opt/agentdeck/bin:$PATH"
+
+# History: large, shared between tmux panes, no duplicates; a command starting with a space isn't saved.
+HISTFILE=~/.zsh_history HISTSIZE=50000 SAVEHIST=50000
+setopt share_history inc_append_history hist_ignore_all_dups hist_ignore_space hist_reduce_blanks
+setopt auto_cd interactive_comments no_beep
+
+# Completion: a menu you can arrow through, case-insensitive.
+autoload -Uz compinit && compinit -d ~/.cache/zcompdump
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}'
+zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+bindkey -e
+
+# Suggestions from history as you type (→ accepts).
+source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#5d6b8a'
+
+# fzf: Ctrl+R searches history, Ctrl+T finds files, Alt+C jumps to a folder.
+source /usr/share/doc/fzf/examples/key-bindings.zsh
+source /usr/share/doc/fzf/examples/completion.zsh
+export FZF_DEFAULT_COMMAND='fd --type f --hidden --exclude .git'
+export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
+export FZF_DEFAULT_OPTS='--height=45% --layout=reverse --border=rounded --info=inline
+  --color=bg+:#121a33,fg:#e8eefb,fg+:#ffffff,hl:#38e1ff,hl+:#38e1ff,info:#94a6c4,border:#2a3560
+  --color=prompt:#b9a8ff,pointer:#8b7cf6,marker:#38e1ff,spinner:#8b7cf6,header:#94a6c4'
+
+# zoxide: `z dnd` jumps to the folder you use most that matches; `zi` picks from a list.
+eval "$(zoxide init zsh)"
+
+# Better ls / cat, plus shortcuts.
+export BAT_THEME="OneHalfDark"
+alias ls='eza --icons=auto --group-directories-first'
+alias ll='eza -la --icons=auto --git --group-directories-first --time-style=relative'
+alias lt='eza --tree --level=2 --icons=auto --git-ignore'
+alias cat='bat --paging=never --style=plain'
+alias lg='lazygit'
+alias top='btop'
+alias p='cd ~/projects'
+alias deck='ad-palette'
+alias gs='git status -sb'
+alias gl='git log --oneline --graph --decorate -20'
+
+# Prompt.
+eval "$(starship init zsh)"
+
+[[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
+
+# The Shell tab greets you with the robot once.
+if [[ -n "$AD_GREET" && -o interactive ]]; then unset AD_GREET; /opt/agentdeck/bin/ad-robot; fi
+
+# Command colouring as you type; must load last.
+source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+typeset -A ZSH_HIGHLIGHT_STYLES
+ZSH_HIGHLIGHT_STYLES[command]='fg=#38e1ff'
+ZSH_HIGHLIGHT_STYLES[builtin]='fg=#38e1ff'
+ZSH_HIGHLIGHT_STYLES[alias]='fg=#38e1ff'
+ZSH_HIGHLIGHT_STYLES[precommand]='fg=#b9a8ff,underline'
+ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=#f43f5e'
+ZSH_HIGHLIGHT_STYLES[path]='fg=#e8eefb,underline'
+ZSH_HIGHLIGHT_STYLES[single-quoted-argument]='fg=#fbbf24'
+ZSH_HIGHLIGHT_STYLES[double-quoted-argument]='fg=#fbbf24'
+ZSH_HIGHLIGHT_STYLES[comment]='fg=#5d6b8a'

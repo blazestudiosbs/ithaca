@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The shortcut bar along the bottom: the keys that always work, then the ones for the program in front.
+#   ad-keys <pane command> <window group> <client width>
+set -uo pipefail
+. /opt/agentdeck/bin/ad-lib
+ad_load_theme
+cmd="${1:-}"; group="${2:-}"; width="${3:-120}"
+
+key()  { printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s,nobold] %s  ' "$2" "$AD_BG" "$1" "$AD_BAR" "$AD_MUTED" "$3"; }
+always() { key "Alt K" "$AD_CYAN" "menu"; key "Alt 1-5" "$AD_CYAN" "tabs"; key "Alt P" "$AD_CYAN" "project"; key "Alt ←→" "$AD_CYAN" "switch"; }
+
+printf '#[bg=%s]' "$AD_BAR"
+if [ "${width:-120}" -lt 80 ] 2>/dev/null; then
+  key "Alt K" "$AD_CYAN" "menu"; key "Alt P" "$AD_CYAN" "project"; key "Alt /" "$AD_DIM" "hide"
+  exit 0
+fi
+always
+printf '#[fg=%s]│  ' "$AD_LINE"
+# Agent tabs always show their agent's keys (after a restart the agent runs under a small launcher, so the
+# program in front can read as "bash"); other tabs go by the program in front.
+case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; esac
+case "$cmd" in
+  claude|node)
+    key Esc "$AD_ACCENT2" stop; key "Shift Tab" "$AD_ACCENT2" "auto-accept"; key /resume "$AD_ACCENT2" "old chats"; key "?" "$AD_ACCENT2" help ;;
+  opencode)
+    key Tab "$AD_ACCENT2" "build/plan"; key Esc "$AD_ACCENT2" stop; key /sessions "$AD_ACCENT2" "old chats"; key /models "$AD_ACCENT2" model ;;
+  sidecar)
+    key "[ ]" "$AD_ACCENT2" views; key "j k" "$AD_ACCENT2" move; key Enter "$AD_ACCENT2" open; key "?" "$AD_ACCENT2" help ;;
+  abtop)
+    key "↑ ↓" "$AD_ACCENT2" select; key Enter "$AD_ACCENT2" "jump to it"; key x "$AD_ACCENT2" stop; key X "$AD_ACCENT2" "free ports" ;;
+  lazygit)
+    key Space "$AD_ACCENT2" stage; key c "$AD_ACCENT2" commit; key P "$AD_ACCENT2" push; key q "$AD_ACCENT2" quit ;;
+  *)
+    key "Ctrl R" "$AD_ACCENT2" history; key "Ctrl T" "$AD_ACCENT2" "find file"; key "z name" "$AD_ACCENT2" jump; key lg "$AD_ACCENT2" git ;;
+esac
+printf '#[align=right]#[fg=%s]Alt / hide ' "$AD_DIM"

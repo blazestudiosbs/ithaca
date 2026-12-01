@@ -1,0 +1,50 @@
+# shellcheck shell=bash
+# Shared helpers for the agentdeck scripts. Sourced, not run.
+#
+# Windows carry two tmux options: @ad_group (claude, local, sidecar, agents, shell) and, for agents, @ad_proj
+# (the project folder's name). Tabs in the top bar are groups; the chips under them are the windows in a group.
+
+AD_HOME=/opt/agentdeck
+AD_SESSION="${AGENTDECK_SESSION:-main}"
+AD_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agentdeck"
+AD_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/agentdeck"
+AD_PROJECTS="${AGENTDECK_PROJECTS:-$HOME/projects}"
+mkdir -p "$AD_STATE" "$AD_CONF" 2>/dev/null || true
+
+ad_theme_name() { cat "$AD_CONF/theme" 2>/dev/null || echo "${AGENTDECK_THEME:-holo}"; }
+ad_load_theme() {
+  local t; t="$(ad_theme_name)"
+  [ -f "$AD_HOME/themes/$t.sh" ] || t=holo
+  # shellcheck source=/dev/null
+  . "$AD_HOME/themes/$t.sh"
+}
+
+# One line per window: id|group|project|activity|name
+ad_windows() {
+  tmux list-windows -t "=$AD_SESSION" -F '#{window_id}|#{@ad_group}|#{@ad_proj}|#{window_activity}|#{window_name}' 2>/dev/null
+}
+
+ad_state_file() { printf '%s/%s__%s.state' "$AD_STATE" "$1" "$(printf '%s' "$2" | tr '/:' '__')"; }
+
+# working | waiting | idle, for one agent window (group, project, last activity).
+# Claude reports through its hooks; Local AI has no hooks, so fresh screen output counts as working.
+ad_state() {
+  local group="$1" proj="$2" activity="${3:-0}" f
+  case "$group" in
+    claude)
+      f="$(ad_state_file claude "$proj")"
+      if [ -f "$f" ]; then cat "$f"; else echo idle; fi ;;
+    local)
+      if [ $(( $(date +%s) - ${activity:-0} )) -lt 6 ]; then echo working; else echo idle; fi ;;
+    *) echo idle ;;
+  esac
+}
+
+# The project folder a window belongs to, or the projects folder itself.
+ad_proj_dir() { if [ -n "${1:-}" ] && [ -d "$AD_PROJECTS/$1" ]; then echo "$AD_PROJECTS/$1"; else echo "$AD_PROJECTS"; fi; }
+
+ad_branch() { git -C "$1" branch --show-current 2>/dev/null; }
+
+ad_refresh() {
+  tmux list-clients -F '#{client_name}' 2>/dev/null | while read -r c; do tmux refresh-client -S -t "$c" 2>/dev/null; done
+}

@@ -1,0 +1,82 @@
+# agentdeck
+
+A terminal workspace for coding agents. Claude Code fills the screen; tabs across the top switch between it,
+a free local AI, Sidecar, an agent monitor and your shell; a shortcut bar along the bottom always shows the keys
+that work right there. It runs in a container and you reach it over SSH, so the same session follows you from
+laptop to desktop to phone.
+
+```
+ ◕‿◕ main  1 Claude ●│ 2 Local AI │ 3 Sidecar │ 4 Agents │ 5 Shell │      my-app  main ● working 9:41 PM
+  ● my-app ⎇ main   ◐ api ⎇ fix-auth waiting for you   + project  Alt+P
+ ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │                                                                                                  │
+ │                                   Claude Code, full screen                                       │
+ │                                                                                                  │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ Alt K menu  Alt 1-5 tabs  Alt P project  Alt ←→ switch │ Esc stop  Shift Tab auto-accept  /resume …
+```
+
+## What's in it
+
+| Tab | What it is |
+| --- | --- |
+| **1 Claude** | [Claude Code](https://docs.claude.com/en/docs/claude-code), one conversation per project. Its own hooks report whether it's working, waiting for you or idle. |
+| **2 Local AI** | [OpenCode](https://github.com/anomalyco/opencode), for a coding assistant on your own models. |
+| **3 Sidecar** | [Sidecar](https://github.com/marcus/sidecar): git diffs, files and conversations for the project you're in. It follows the project you're working on. |
+| **4 Agents** | [abtop](https://github.com/graykode/abtop): every agent with its tokens, context, processes and ports. Enter jumps to one. |
+| **5 Shell** | zsh with a two-line [Starship](https://starship.rs) prompt, fzf, zoxide, eza, bat, [lazygit](https://github.com/jesseduffield/lazygit) and btop. |
+
+- **Projects**: each folder in your projects folder can be open in Claude, Local AI or both. The second line of
+  the top bar lists what's open in the current tab, with a dot for working (●), waiting for you (◐) or idle (○).
+- **The robot** in the top-left corner sums it up: ◕‿◕ something's working, ◕?◕ something's waiting for you,
+  –‿– all resting. A bigger one greets you in the Shell tab.
+- **Restarts**: what was open comes back, each agent continuing its last conversation.
+- **Phones**: under 80 columns the bars shrink to numbers and icons.
+- **Themes**: holo, ocean, rose, emerald, graphite (`ad-theme pick`, or Alt+K → Change the colour theme).
+
+## Keys
+
+Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's settings).
+
+| Keys | Does |
+| --- | --- |
+| Alt+K | the command palette: type what you want to do |
+| Alt+1 … Alt+5 | tabs (or click / tap them) |
+| Alt+P | project picker. Enter opens in this tab, Ctrl+O in Claude, Ctrl+L in Local AI, Ctrl+S in Sidecar |
+| Alt+← / Alt+→ | previous / next project in this tab (or click a project) |
+| Alt+/ | hide or show the shortcut bar |
+| Ctrl+B then d | leave; everything keeps running |
+
+## Getting started
+
+You need Docker with Compose.
+
+```sh
+git clone <this repo> agentdeck && cd agentdeck
+cp .env.example .env        # set AGENTDECK_USER, AGENTDECK_UID (id -u) and AGENTDECK_PROJECTS
+mkdir -p data/etc && cat ~/.ssh/id_ed25519.pub > data/etc/authorized_keys
+docker compose up -d --build
+ssh -p 2222 <AGENTDECK_USER>@localhost
+```
+
+The first start installs Claude Code into the workspace's home folder; run `claude` once to sign in. Your
+claude.ai account's plugins, skills and connectors come with it.
+
+To reach it from other devices, set `AGENTDECK_BIND` to a private address, for example your
+[Tailscale](https://tailscale.com) IP. Never bind it to a public address.
+
+## Security
+
+- SSH with your keys only: no passwords, no root login.
+- The container sees your projects folder and its own home. It has no Docker socket and no extra privileges;
+  `sudo` works inside the container only.
+- Each tool the image downloads is pinned to a release and checked against its published SHA-256.
+
+## Credits
+
+agentdeck installs these tools and doesn't include their code: Claude Code (Anthropic), OpenCode (MIT),
+Sidecar (MIT), abtop (MIT), Starship (ISC), lazygit (MIT), Node.js (MIT), plus Ubuntu packages.
+
+## License
+
+MIT

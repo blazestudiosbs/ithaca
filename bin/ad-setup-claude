@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Adds agentdeck's hooks to Claude Code's user settings (~/.claude/settings.json), keeping everything already
+# there. Safe to run again: hooks already present aren't added twice.
+set -euo pipefail
+f="$HOME/.claude/settings.json"
+mkdir -p "$HOME/.claude"
+[ -s "$f" ] || echo '{}' > "$f"
+tmp="$(mktemp)"
+jq '
+  def add($event; $state):
+    .hooks[$event] = ((.hooks[$event] // []) as $h
+      | if ([$h[].hooks[]?.command] | any(test("ad-hook"))) then $h
+        else $h + [{"hooks": [{"type": "command", "command": ("/opt/agentdeck/bin/ad-hook " + $state)}]}] end);
+  .hooks = (.hooks // {})
+  | add("UserPromptSubmit"; "working") | add("PreToolUse"; "working")
+  | add("Notification"; "waiting") | add("Stop"; "idle")
+  | add("SessionStart"; "idle") | add("SessionEnd"; "gone")
+' "$f" > "$tmp" && mv "$tmp" "$f"
+echo "Claude Code hooks are set up in $f"
