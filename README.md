@@ -1,4 +1,7 @@
-# agentdeck
+# Ithaca
+
+*Home base for your coding agents. Like Odysseus's Ithaca, it's where you come back to: sign in from any
+machine and you're right where you left off.*
 
 A terminal workspace for coding agents. Claude Code fills the screen; tabs across the top switch between it,
 a free local AI, Sidecar, an agent monitor and your shell; a shortcut bar along the bottom always shows the keys
@@ -31,7 +34,7 @@ laptop to desktop to phone.
 - **The robot** in the top-left corner sums it up: ◕‿◕ something's working, ◕?◕ something's waiting for you,
   –‿– all resting. A bigger one greets you in the Shell tab.
 - **Separate copies**: each agent works in its own [git worktree](https://git-scm.com/docs/git-worktree) on its own
-  branch (`agentdeck/claude`, `agentdeck/local`), so two agents never edit the same files. Alt+K → *Bring this
+  branch (`ithaca/claude`, `ithaca/local`), so two agents never edit the same files. Alt+K → *Bring this
   agent's work into the project* merges it (never over uncommitted work, backing out on conflicts); *Update this
   agent from the project* brings it up to date.
 - **/local in Claude** hands a small, mechanical job to your free local model in a separate copy and gives Claude
@@ -42,7 +45,7 @@ laptop to desktop to phone.
 - **Slack pings** when an agent is waiting for you, or finishes a turn that took more than two minutes.
 - **Restarts**: what was open comes back, each agent continuing its last conversation.
 - **Phones**: under 80 columns the bars shrink to numbers and icons.
-- **Themes**: holo, ocean, rose, emerald, graphite (`ad-theme pick`, or Alt+K → Change the colour theme).
+- **Themes**: holo, ocean, rose, emerald, graphite (`ith-theme pick`, or Alt+K → Change the colour theme).
 
 ## Keys
 
@@ -62,11 +65,11 @@ Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's sett
 You need Docker with Compose.
 
 ```sh
-git clone <this repo> agentdeck && cd agentdeck
-cp .env.example .env        # set AGENTDECK_USER, AGENTDECK_UID (id -u) and AGENTDECK_PROJECTS
+git clone <this repo> ithaca && cd ithaca
+cp .env.example .env        # set ITHACA_USER, ITHACA_UID (id -u) and ITHACA_PROJECTS
 mkdir -p data/etc && cat ~/.ssh/id_ed25519.pub > data/etc/authorized_keys
 docker compose up -d --build
-ssh -p 2222 <AGENTDECK_USER>@localhost
+ssh -p 2222 <ITHACA_USER>@localhost
 ```
 
 The first start installs Claude Code into the workspace's home folder; the Claude tab walks you through signing
@@ -74,12 +77,12 @@ in (paste the code with Cmd+V on a Mac, Ctrl+V in Windows Terminal). Your claude
 connectors come with it.
 
 Optional:
-- **Your own models**: set `AGENTDECK_OLLAMA_URL` to an Ollama server. Local AI and `/local` then use only
+- **Your own models**: set `ITHACA_OLLAMA_URL` to an Ollama server. Local AI and `/local` then use only
   those models; OpenCode's hosted models are switched off.
 - **Slack pings**: put a Slack incoming-webhook URL in `data/etc/slack_webhook`. It's read from that private file
   and never shown or logged.
 
-To reach it from other devices, set `AGENTDECK_BIND` to a private address, for example your
+To reach it from other devices, set `ITHACA_BIND` to a private address, for example your
 [Tailscale](https://tailscale.com) IP. Never bind it to a public address.
 
 ## Security
@@ -91,7 +94,7 @@ To reach it from other devices, set `AGENTDECK_BIND` to a private address, for e
 
 ## Credits
 
-agentdeck installs these tools and doesn't include their code: Claude Code (Anthropic), OpenCode (MIT),
+Ithaca installs these tools and doesn't include their code: Claude Code (Anthropic), OpenCode (MIT),
 Sidecar (MIT), abtop (MIT), Starship (ISC), lazygit (MIT), Node.js (MIT), plus Ubuntu packages.
 
 ## License

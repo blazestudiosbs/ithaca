@@ -1,16 +1,16 @@
-# agentdeck shell settings (managed: they update with the image). Add your own in ~/.zshrc.local.
+# ithaca shell settings (managed: they update with the image). Add your own in ~/.zshrc.local.
 
 # Every interactive SSH login joins the workspace (tabs, agents, projects), building it if needed.
-# Set NO_TMUX=1 to skip it for one login, e.g. `ssh -t agentdeck NO_TMUX=1 zsh`.
+# Set NO_TMUX=1 to skip it for one login, e.g. `ssh -t ithaca NO_TMUX=1 zsh`.
 if [[ -o interactive && -n "$SSH_TTY" && -z "$TMUX" && -z "$NO_TMUX" ]] && command -v tmux >/dev/null; then
-  exec /opt/agentdeck/bin/ad-attach
+  exec /opt/ithaca/bin/ith-attach
 fi
 
-[ -f /run/agentdeck/env ] && . /run/agentdeck/env   # agentdeck settings and time zone
+[ -f /run/ithaca/env ] && . /run/ithaca/env   # ithaca settings and time zone
 export LANG=en_US.UTF-8 EDITOR=nano PAGER=less COLORTERM=truecolor
 export PATH="$HOME/.local/bin:$PATH"
-export STARSHIP_CONFIG=/opt/agentdeck/config/starship.toml
-export PATH="/opt/agentdeck/bin:$PATH"
+export STARSHIP_CONFIG=/opt/ithaca/config/starship.toml
+export PATH="/opt/ithaca/bin:$PATH"
 
 # History: large, shared between tmux panes, no duplicates; a command starting with a space isn't saved.
 HISTFILE=~/.zsh_history HISTSIZE=50000 SAVEHIST=50000
@@ -49,7 +49,7 @@ alias cat='bat --paging=never --style=plain'
 alias lg='lazygit'
 alias top='btop'
 alias p='cd ~/projects'
-alias deck='ad-palette'
+alias deck='ith-palette'
 alias gs='git status -sb'
 alias gl='git log --oneline --graph --decorate -20'
 
@@ -59,7 +59,7 @@ eval "$(starship init zsh)"
 [[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
 
 # The Shell tab greets you with the robot once.
-if [[ -n "$AD_GREET" && -o interactive ]]; then unset AD_GREET; /opt/agentdeck/bin/ad-robot; fi
+if [[ -n "$ITH_GREET" && -o interactive ]]; then unset ITH_GREET; /opt/ithaca/bin/ith-robot; fi
 
 # Command colouring as you type; must load last.
 source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh

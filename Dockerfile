@@ -1,4 +1,4 @@
-# agentdeck: a terminal workspace for coding agents.
+# ithaca: a terminal workspace for coding agents.
 # Claude Code full screen, tabs across the top (Claude, Local AI, Sidecar, Agents, Shell), a shortcut bar along
 # the bottom, a project picker and a command palette. Reached over SSH with keys only.
 FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
@@ -7,7 +7,7 @@ ARG USERNAME=dev
 ARG UID=1000
 ARG GID=1000
 ENV DEBIAN_FRONTEND=noninteractive LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=Etc/UTC \
-    AGENTDECK_USER=${USERNAME} PATH=/opt/agentdeck/bin:$PATH
+    ITHACA_USER=${USERNAME} PATH=/opt/ithaca/bin:$PATH
 
 # Ubuntu's image drops /usr/share/doc; fzf's zsh key bindings live there, so keep that one folder.
 RUN echo 'path-include=/usr/share/doc/fzf/*' >> /etc/dpkg/dpkg.cfg.d/excludes \
@@ -55,20 +55,20 @@ RUN set -eux; cd /tmp; \
 # The person using the workspace. Sudo works inside the container only.
 RUN userdel -r ubuntu 2>/dev/null || true; \
     groupadd -g "$GID" "$USERNAME" && useradd -u "$UID" -g "$GID" -m -s /usr/bin/zsh "$USERNAME"; \
-    echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/agentdeck && chmod 440 /etc/sudoers.d/agentdeck; \
+    echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ithaca && chmod 440 /etc/sudoers.d/ithaca; \
     mkdir -p /run/sshd
 
-COPY bin/ /opt/agentdeck/bin/
-COPY config/ /opt/agentdeck/config/
-COPY themes/ /opt/agentdeck/themes/
+COPY bin/ /opt/ithaca/bin/
+COPY config/ /opt/ithaca/config/
+COPY themes/ /opt/ithaca/themes/
 COPY rootfs/ /
 # COPY carries the build machine's folder permissions, and git doesn't record them: reset the system folders
 # rootfs/ touches, or SSH refuses keys under a group-writable /etc.
 RUN chmod 755 / /etc /etc/ssh /etc/ssh/sshd_config.d /usr /usr/local /usr/local/bin \
-    && chmod 644 /etc/ssh/sshd_config.d/00-agentdeck.conf \
-    && chmod 755 /opt/agentdeck/bin/* /usr/local/bin/agentdeck-entrypoint && chmod -R a+rX /opt/agentdeck \
-    && sed -i "s/__USER__/${USERNAME}/" /etc/ssh/sshd_config.d/00-agentdeck.conf
+    && chmod 644 /etc/ssh/sshd_config.d/00-ithaca.conf \
+    && chmod 755 /opt/ithaca/bin/* /usr/local/bin/ithaca-entrypoint && chmod -R a+rX /opt/ithaca \
+    && sed -i "s/__USER__/${USERNAME}/" /etc/ssh/sshd_config.d/00-ithaca.conf
 
 EXPOSE 2222
 HEALTHCHECK --interval=60s --timeout=5s CMD bash -c '</dev/tcp/127.0.0.1/2222' || exit 1
-ENTRYPOINT ["/usr/local/bin/agentdeck-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/ithaca-entrypoint"]

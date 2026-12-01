@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Builds the workspace session: Shell, Agents and Sidecar tabs, then every project that was open in Claude or
+# Local AI before the last restart, each continuing its last conversation.
+set -uo pipefail
+. /opt/ithaca/bin/ith-lib
+tmux has-session -t "=$ITH_SESSION" 2>/dev/null && exit 0
+tmux new-session -d -s "$ITH_SESSION" -n shell -e ITH_GREET=1 -x "${COLUMNS:-160}" -y "${LINES:-48}"
+tmux set -w -t "=$ITH_SESSION:shell" @ith_group shell
+id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n agents abtop); tmux set -w -t "$id" @ith_group agents
+last="$(cat "$ITH_STATE/last_project" 2>/dev/null)"
+id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n sidecar -c "$(ith_proj_dir "$last")" sidecar); tmux set -w -t "$id" @ith_group sidecar
+if [ -f "$ITH_STATE/layout" ]; then
+  while read -r group proj; do
+    [ -d "$ITH_PROJECTS/$proj" ] && /opt/ithaca/bin/ith-go open "$group" "$proj" restore
+  done < "$ITH_STATE/layout"
+fi
+rm -f "$ITH_STATE"/claude__*.state      # old states from before the restart
+tmux select-window -t "=$ITH_SESSION:shell"

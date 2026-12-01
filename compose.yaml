@@ -1,34 +1,34 @@
-# agentdeck. Settings come from .env (copy .env.example); nothing personal lives in this file.
+# ithaca. Settings come from .env (copy .env.example); nothing personal lives in this file.
 services:
-  agentdeck:
+  ithaca:
     build:
       context: .
       args:
-        USERNAME: ${AGENTDECK_USER:-dev}
-        UID: ${AGENTDECK_UID:-1000}
-        GID: ${AGENTDECK_GID:-1000}
-    container_name: ${AGENTDECK_CONTAINER:-agentdeck}
-    hostname: ${AGENTDECK_HOSTNAME:-agentdeck}
+        USERNAME: ${ITHACA_USER:-dev}
+        UID: ${ITHACA_UID:-1000}
+        GID: ${ITHACA_GID:-1000}
+    container_name: ${ITHACA_CONTAINER:-ithaca}
+    hostname: ${ITHACA_HOSTNAME:-ithaca}
     ports:
-      # SSH. Defaults to this machine only; set AGENTDECK_BIND to a private address (e.g. your Tailscale IP)
+      # SSH. Defaults to this machine only; set ITHACA_BIND to a private address (e.g. your Tailscale IP)
       # to reach it from other devices. Never bind it to a public address.
-      - "${AGENTDECK_BIND:-127.0.0.1}:${AGENTDECK_PORT:-2222}:2222"
+      - "${ITHACA_BIND:-127.0.0.1}:${ITHACA_PORT:-2222}:2222"
     environment:
       TZ: ${TZ:-Etc/UTC}
-      AGENTDECK_NAME: ${AGENTDECK_NAME:-}
-      AGENTDECK_THEME: ${AGENTDECK_THEME:-holo}
+      ITHACA_NAME: ${ITHACA_NAME:-}
+      ITHACA_THEME: ${ITHACA_THEME:-holo}
       # Your own models for the Local AI tab and /local (an Ollama server); leave empty to skip.
-      AGENTDECK_OLLAMA_URL: ${AGENTDECK_OLLAMA_URL:-}
-      AGENTDECK_LOCAL_MODEL: ${AGENTDECK_LOCAL_MODEL:-}
-      AGENTDECK_LOCAL_SMALL_MODEL: ${AGENTDECK_LOCAL_SMALL_MODEL:-}
-      AGENTDECK_MODELS_LABEL: ${AGENTDECK_MODELS_LABEL:-models}
-      AGENTDECK_WORKTREES: ${AGENTDECK_WORKTREES:-on}
-      AGENTDECK_PING_AFTER: ${AGENTDECK_PING_AFTER:-120}
+      ITHACA_OLLAMA_URL: ${ITHACA_OLLAMA_URL:-}
+      ITHACA_LOCAL_MODEL: ${ITHACA_LOCAL_MODEL:-}
+      ITHACA_LOCAL_SMALL_MODEL: ${ITHACA_LOCAL_SMALL_MODEL:-}
+      ITHACA_MODELS_LABEL: ${ITHACA_MODELS_LABEL:-models}
+      ITHACA_WORKTREES: ${ITHACA_WORKTREES:-on}
+      ITHACA_PING_AFTER: ${ITHACA_PING_AFTER:-120}
     volumes:
-      - ${AGENTDECK_DATA:-./data}/home:/home/${AGENTDECK_USER:-dev}
-      - ${AGENTDECK_PROJECTS:-./data/projects}:/home/${AGENTDECK_USER:-dev}/projects
-      - ${AGENTDECK_DATA:-./data}/etc:/etc/agentdeck
-    cpus: ${AGENTDECK_CPUS:-4}
-    mem_limit: ${AGENTDECK_MEMORY:-4g}
+      - ${ITHACA_DATA:-./data}/home:/home/${ITHACA_USER:-dev}
+      - ${ITHACA_PROJECTS:-./data/projects}:/home/${ITHACA_USER:-dev}/projects
+      - ${ITHACA_DATA:-./data}/etc:/etc/ithaca
+    cpus: ${ITHACA_CPUS:-4}
+    mem_limit: ${ITHACA_MEMORY:-4g}
     pids_limit: 2048
     restart: unless-stopped

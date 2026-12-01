@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
 # The workspace robot and its greeting: what's running, what's waiting for you, what changed today.
 set -uo pipefail
-. /opt/agentdeck/bin/ad-lib
-ad_load_theme
+. /opt/ithaca/bin/ith-lib
+ith_load_theme
 c() { printf '\033[38;2;%d;%d;%dm' "0x${1:1:2}" "0x${1:3:2}" "0x${1:5:2}"; }
 R=$'\033[0m'; B=$'\033[1m'
 work=0; wait=0; waitwhere=""
 while IFS='|' read -r _ group proj activity _; do
   case "$group" in claude|local)
-    case "$(ad_state "$group" "$proj" "$activity")" in
+    case "$(ith_state "$group" "$proj" "$activity")" in
       working) work=$((work + 1)) ;;
       waiting) wait=$((wait + 1)); waitwhere="${waitwhere:+$waitwhere, }$proj" ;;
     esac ;;
   esac
-done < <(ad_windows)
+done < <(ith_windows)
 changed=0
-for d in "$AD_PROJECTS"/*/; do
+for d in "$ITH_PROJECTS"/*/; do
   [ -n "$(git -C "$d" log --since=midnight --oneline -1 2>/dev/null)" ] && changed=$((changed + 1))
 done
 h=$((10#$(date +%H))); hello="Evening"
 if [ "$h" -ge 5 ] && [ "$h" -lt 12 ]; then hello="Morning"; elif [ "$h" -ge 12 ] && [ "$h" -lt 18 ]; then hello="Afternoon"; fi
-name="${AGENTDECK_NAME:-$(id -un)}"; name="${name^}"
+name="${ITHACA_NAME:-$(id -un)}"; name="${name^}"
 eyes="◉   ◉"; [ $wait -gt 0 ] && eyes="◉ ? ◉"; [ $work -eq 0 ] && [ $wait -eq 0 ] && eyes="─   ─"
-A=$(c "$AD_ACCENT"); L=$(c "$AD_ACCENT2"); E=$(c "$AD_CYAN"); D=$(c "$AD_DIM"); G=$(c "$AD_GREEN"); Y=$(c "$AD_AMBER")
+A=$(c "$ITH_ACCENT"); L=$(c "$ITH_ACCENT2"); E=$(c "$ITH_CYAN"); D=$(c "$ITH_DIM"); G=$(c "$ITH_GREEN"); Y=$(c "$ITH_AMBER")
 status="${D}nothing running yet"
 [ $work -gt 0 ] && status="${G}$work agent$([ $work = 1 ] || echo s) working"
 [ $wait -gt 0 ] && status="$status${D} · ${Y}$wait waiting for you ${D}($waitwhere)"
@@ -36,5 +36,5 @@ lines=(
   "    ${A}▀▀ ▀▀${R}"
 )
 printf '%s\n' "${lines[@]}"
-[ -x /opt/agentdeck/bin/ad-greeting-extra ] && /opt/agentdeck/bin/ad-greeting-extra
+[ -x /opt/ithaca/bin/ith-greeting-extra ] && /opt/ithaca/bin/ith-greeting-extra
 true

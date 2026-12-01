@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sets Claude Code up for agentdeck, keeping everything you already have (safe to run again):
-#  - hooks that report each agent's state to the top bar and send Slack pings (older agentdeck hooks are
+# Sets Claude Code up for ithaca, keeping everything you already have (safe to run again):
+#  - hooks that report each agent's state to the top bar and send Slack pings (older ithaca hooks are
 #    replaced; your own hooks are left alone)
 #  - safety lists: everyday read-only commands run without asking, risky ones always ask, a few never run
 #    (added to your own lists, never replacing them)
@@ -12,24 +12,27 @@ mkdir -p "$HOME/.claude/commands"
 [ -s "$f" ] || echo '{}' > "$f"
 tmp="$(mktemp)"
 jq '
-  def ours($h): [$h[]? | select([.hooks[]?.command // ""] | any(test("ad-hook")) | not)];
+  def ours($h): [$h[]? | select([.hooks[]?.command // ""] | any(test("(ad|ith)-hook")) | not)];   # incl. hooks from the agentdeck days
   def hook($event; $arg):
-    .hooks[$event] = (ours(.hooks[$event]) + [{"hooks": [{"type": "command", "command": ("/opt/agentdeck/bin/ad-hook " + $arg)}]}]);
+    .hooks[$event] = (ours(.hooks[$event]) + [{"hooks": [{"type": "command", "command": ("/opt/ithaca/bin/ith-hook " + $arg)}]}]);
   def union($key; $items): .permissions[$key] = ((.permissions[$key] // []) + $items | unique);
   .hooks = (.hooks // {}) | .permissions = (.permissions // {})
   | hook("UserPromptSubmit"; "prompt") | hook("PreToolUse"; "tool") | hook("Notification"; "waiting")
   | hook("Stop"; "idle") | hook("SessionStart"; "start") | hook("SessionEnd"; "gone")
   | union("allow"; ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
-      "Bash(git branch:*)", "Bash(ls:*)", "Bash(pwd)", "Bash(rg:*)", "Bash(fd:*)", "Bash(ad-local:*)",
+      "Bash(git branch:*)", "Bash(ls:*)", "Bash(pwd)", "Bash(rg:*)", "Bash(fd:*)", "Bash(ith-local:*)",
       "Bash(npm test:*)", "Bash(npm run test:*)", "Bash(npm run lint:*)", "Bash(pytest:*)",
       "Bash(python -m pytest:*)", "Bash(python3 -m pytest:*)"])
   | union("ask"; ["Bash(git push:*)", "Bash(rm -rf:*)", "Bash(git reset --hard:*)", "Bash(git clean:*)",
       "Bash(docker:*)", "Bash(curl:*)"])
   | union("deny"; ["Bash(sudo:*)", "Bash(git push --force:*)", "Bash(git push -f:*)",
-      "Read(**/.env)", "Read(**/.env.local)", "Read(**/*.pem)", "Read(/etc/agentdeck/**)"])
+      "Read(**/.env)", "Read(**/.env.local)", "Read(**/*.pem)", "Read(/etc/ithaca/**)"])
 ' "$f" > "$tmp" && mv "$tmp" "$f"
-[ -f "$HOME/.claude/commands/local.md" ] || cp /opt/agentdeck/config/claude/local.md "$HOME/.claude/commands/local.md"
+# Install /local, or update a copy from before the rename (it called ad-local).
+if [ ! -f "$HOME/.claude/commands/local.md" ] || grep -q 'ad-local' "$HOME/.claude/commands/local.md"; then
+  cp /opt/ithaca/config/claude/local.md "$HOME/.claude/commands/local.md"
+fi
 if [ "$(jq -r '.statusLine.command // empty' "$f")" = "" ] && command -v abtop >/dev/null; then
   abtop --setup >/dev/null 2>&1 || true
 fi
-echo "Claude Code is set up for agentdeck ($f)."
+echo "Claude Code is set up for ithaca ($f)."

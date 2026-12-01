@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # Called by Claude Code's hooks with the event: prompt, tool, waiting, idle (a turn ended), start or gone.
 # Writes the agent's state (working / waiting / idle) for the top bar, times each turn, sends Slack pings
-# (ad-notify) and redraws the bar. Never blocks Claude: it always exits 0 quickly.
-. /opt/agentdeck/bin/ad-lib
+# (ith-notify) and redraws the bar. Never blocks Claude: it always exits 0 quickly.
+. /opt/ithaca/bin/ith-lib
 event="${1:-idle}"
 cat >/dev/null 2>&1 || true   # Claude sends event details on stdin; not needed here
 [ -n "${TMUX_PANE:-}" ] || exit 0
-IFS='|' read -r group proj < <(tmux display -p -t "$TMUX_PANE" '#{@ad_group}|#{@ad_proj}' 2>/dev/null)
+IFS='|' read -r group proj < <(tmux display -p -t "$TMUX_PANE" '#{@ith_group}|#{@ith_proj}' 2>/dev/null)
 [ "${group:-}" = claude ] && [ -n "${proj:-}" ] || exit 0
-f="$(ad_state_file claude "$proj")"; t="${f%.state}.turn"
+f="$(ith_state_file claude "$proj")"; t="${f%.state}.turn"
 case "$event" in
   prompt)  echo working > "$f"; date +%s > "$t" ;;
   tool)    echo working > "$f" ;;
-  waiting) echo waiting > "$f"; /opt/agentdeck/bin/ad-notify waiting claude "$proj" >/dev/null 2>&1 & ;;
+  waiting) echo waiting > "$f"; /opt/ithaca/bin/ith-notify waiting claude "$proj" >/dev/null 2>&1 & ;;
   idle)
     echo idle > "$f"
-    if [ -f "$t" ] && [ $(( $(date +%s) - $(cat "$t") )) -ge "${AGENTDECK_PING_AFTER:-120}" ]; then
-      /opt/agentdeck/bin/ad-notify finished claude "$proj" "$(( $(date +%s) - $(cat "$t") ))" >/dev/null 2>&1 &
+    if [ -f "$t" ] && [ $(( $(date +%s) - $(cat "$t") )) -ge "${ITHACA_PING_AFTER:-120}" ]; then
+      /opt/ithaca/bin/ith-notify finished claude "$proj" "$(( $(date +%s) - $(cat "$t") ))" >/dev/null 2>&1 &
     fi
     rm -f "$t" ;;
   start)   echo idle > "$f" ;;
   gone)    rm -f "$f" "$t" ;;
 esac
-ad_refresh
+ith_refresh
 exit 0

@@ -1,5 +1,5 @@
-# agentdeck prompt: two lines in the Holo colours.
-#   ╭─ agentdeck ~/projects/homeserver-d-d-hub  main +2 ?1  3.12 took 4s
+# ithaca prompt: two lines in the Holo colours.
+#   ╭─ ithaca ~/projects/homeserver-d-d-hub  main +2 ?1  3.12 took 4s
 #   ╰─❯
 # The icons need a Nerd Font on the machine you connect from (JetBrainsMono Nerd Font).
 "$schema" = "https://starship.rs/config-schema.json"

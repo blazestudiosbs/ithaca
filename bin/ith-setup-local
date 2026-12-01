@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Points OpenCode (the Local AI tab) at your own Ollama models, and only those.
 
-Reads AGENTDECK_OLLAMA_URL, asks Ollama which models it has and the context each was given (num_ctx), and
+Reads ITHACA_OLLAMA_URL, asks Ollama which models it has and the context each was given (num_ctx), and
 merges an "ollama" provider into ~/.config/opencode/opencode.json, with OpenCode's own hosted models switched
 off, so the Local AI tab can never reach a paid or remote model. Everything else in that file is kept.
-AGENTDECK_LOCAL_MODEL / AGENTDECK_LOCAL_SMALL_MODEL choose the default and the quick model.
-Without AGENTDECK_OLLAMA_URL, or when Ollama doesn't answer, nothing is changed.
+ITHACA_LOCAL_MODEL / ITHACA_LOCAL_SMALL_MODEL choose the default and the quick model.
+Without ITHACA_OLLAMA_URL, or when Ollama doesn't answer, nothing is changed.
 """
 import json
 import os
@@ -13,9 +13,9 @@ import re
 import sys
 import urllib.request
 
-url = os.environ.get("AGENTDECK_OLLAMA_URL", "").rstrip("/")
+url = os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")
 if not url:
-    print("AGENTDECK_OLLAMA_URL isn't set; the Local AI tab keeps OpenCode's own settings.")
+    print("ITHACA_OLLAMA_URL isn't set; the Local AI tab keeps OpenCode's own settings.")
     sys.exit(0)
 
 
@@ -51,9 +51,9 @@ if not models:
     print("Ollama has no chat models yet; nothing changed.")
     sys.exit(0)
 
-prefer = [os.environ.get("AGENTDECK_LOCAL_MODEL", ""), "qwen3.5:9b", "coder-evolved:latest", "qwen2.5-coder:7b", "qwen3:8b"]
+prefer = [os.environ.get("ITHACA_LOCAL_MODEL", ""), "qwen3.5:9b", "coder-evolved:latest", "qwen2.5-coder:7b", "qwen3:8b"]
 default = next((p for p in prefer if p in models), max(models, key=lambda n: sizes[n]))
-small = os.environ.get("AGENTDECK_LOCAL_SMALL_MODEL", "")
+small = os.environ.get("ITHACA_LOCAL_SMALL_MODEL", "")
 if small not in models:
     small = min(models, key=lambda n: sizes[n])
 

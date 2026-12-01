@@ -1,0 +1,85 @@
+# shellcheck shell=bash
+# Shared helpers for the ithaca scripts. Sourced, not run.
+#
+# Windows carry two tmux options: @ith_group (claude, local, sidecar, agents, shell) and, for agents, @ith_proj
+# (the project folder's name). Tabs in the top bar are groups; the chips under them are the windows in a group.
+
+# Settings from the container's environment (SSH sessions start without them).
+# shellcheck source=/dev/null
+[ -f /run/ithaca/env ] && . /run/ithaca/env
+ITH_HOME=/opt/ithaca
+ITH_SESSION="${ITHACA_SESSION:-main}"
+ITH_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ithaca"
+ITH_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ithaca"
+ITH_PROJECTS="${ITHACA_PROJECTS:-$HOME/projects}"
+mkdir -p "$ITH_STATE" "$ITH_CONF" 2>/dev/null || true
+
+ith_theme_name() { cat "$ITH_CONF/theme" 2>/dev/null || echo "${ITHACA_THEME:-holo}"; }
+ith_load_theme() {
+  local t; t="$(ith_theme_name)"
+  [ -f "$ITH_HOME/themes/$t.sh" ] || t=holo
+  # shellcheck source=/dev/null
+  . "$ITH_HOME/themes/$t.sh"
+}
+
+# One line per window: id|group|project|activity|name|folder (folder: where the agent works, its worktree)
+ith_windows() {
+  tmux list-windows -t "=$ITH_SESSION" -F '#{window_id}|#{@ith_group}|#{@ith_proj}|#{window_activity}|#{window_name}|#{@ith_dir}' 2>/dev/null
+}
+
+ith_state_file() { printf '%s/%s__%s.state' "$ITH_STATE" "$1" "$(printf '%s' "$2" | tr '/:' '__')"; }
+
+# working | waiting | idle, for one agent window (group, project, last activity).
+# Claude reports through its hooks; Local AI has no hooks, so fresh screen output counts as working.
+ith_state() {
+  local group="$1" proj="$2" activity="${3:-0}" f
+  case "$group" in
+    claude)
+      f="$(ith_state_file claude "$proj")"
+      if [ -f "$f" ]; then cat "$f"; else echo idle; fi ;;
+    local)
+      if [ $(( $(date +%s) - ${activity:-0} )) -lt 6 ]; then echo working; else echo idle; fi ;;
+    *) echo idle ;;
+  esac
+}
+
+# The project folder a window belongs to, or the projects folder itself.
+ith_proj_dir() { if [ -n "${1:-}" ] && [ -d "$ITH_PROJECTS/$1" ]; then echo "$ITH_PROJECTS/$1"; else echo "$ITH_PROJECTS"; fi; }
+
+ith_branch() { git -C "$1" branch --show-current 2>/dev/null; }
+
+# Worktrees: each agent works in its own copy of the project, on its own branch (ithaca/<agent>), so two
+# agents never edit the same files. They live next to your projects, in a hidden folder, so the paths are
+# the same inside and outside the container. ITHACA_WORKTREES=off makes agents work in the project itself.
+ITH_WORKTREES="$ITH_PROJECTS/.ithaca-worktrees"
+ith_is_repo_root() { # a git repository with at least one commit, whose top folder is this folder
+  [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$1" ] && git -C "$1" rev-parse -q --verify HEAD >/dev/null 2>&1
+}
+ith_worktree() { # project agent -> the folder the agent should work in (creates the worktree when needed)
+  local proj="$1" agent="$2" main="$ITH_PROJECTS/$1" wt="$ITH_WORKTREES/$1/$2" branch="ithaca/$2"
+  if [ "${ITHACA_WORKTREES:-on}" = off ] || ! ith_is_repo_root "$main"; then echo "$main"; return; fi
+  if [ -d "$wt" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then echo "$wt"; return; fi
+  mkdir -p "$ITH_WORKTREES/$1"
+  git -C "$main" worktree prune >/dev/null 2>&1
+  if git -C "$main" show-ref -q --verify "refs/heads/$branch"; then
+    git -C "$main" worktree add -q "$wt" "$branch" >/dev/null 2>&1 || { echo "$main"; return; }
+  else
+    git -C "$main" worktree add -q -b "$branch" "$wt" HEAD >/dev/null 2>&1 || { echo "$main"; return; }
+  fi
+  echo "$wt"
+}
+
+# Home models (Ollama): whether they answer, checked at most every 30 s in the background.
+ith_models_state() {
+  [ -n "${ITHACA_OLLAMA_URL:-}" ] || { echo none; return; }
+  local f="$ITH_STATE/models"
+  if [ ! -f "$f" ] || [ $(( $(date +%s) - $(stat -c %Y "$f") )) -gt 30 ]; then
+    touch "$f"
+    ( if curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; then echo up; else echo down; fi > "$f.tmp" && mv "$f.tmp" "$f" ) >/dev/null 2>&1 &
+  fi
+  cat "$f" 2>/dev/null || echo down
+}
+
+ith_refresh() {
+  tmux list-clients -F '#{client_name}' 2>/dev/null | while read -r c; do tmux refresh-client -S -t "$c" 2>/dev/null; done
+}

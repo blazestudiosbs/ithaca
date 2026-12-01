@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 # Slack pings: an agent is waiting for you, or finished a long turn.
-#   ad-notify waiting <agent> <project>
-#   ad-notify finished <agent> <project> <seconds>
-#   ad-notify test
-# The webhook comes from /etc/agentdeck/slack_webhook (a private file) or AGENTDECK_SLACK_WEBHOOK, and is never
+#   ith-notify waiting <agent> <project>
+#   ith-notify finished <agent> <project> <seconds>
+#   ith-notify test
+# The webhook comes from /etc/ithaca/slack_webhook (a private file) or ITHACA_SLACK_WEBHOOK, and is never
 # printed or logged. "waiting" pings at most once per project every 10 minutes. Turn pings off with
-# Alt+K → Slack pings, which creates ~/.config/agentdeck/pings-off.
-. /opt/agentdeck/bin/ad-lib
-hook="${AGENTDECK_SLACK_WEBHOOK:-$(cat /etc/agentdeck/slack_webhook 2>/dev/null)}"
+# Alt+K → Slack pings, which creates ~/.config/ithaca/pings-off.
+. /opt/ithaca/bin/ith-lib
+hook="${ITHACA_SLACK_WEBHOOK:-$(cat /etc/ithaca/slack_webhook 2>/dev/null)}"
 case "$hook" in https://*) ;; *) exit 0 ;; esac
-[ -f "$AD_CONF/pings-off" ] && [ "${1:-}" != test ] && exit 0
-host="${AGENTDECK_HOSTNAME_LABEL:-$(hostname)}"
+[ -f "$ITH_CONF/pings-off" ] && [ "${1:-}" != test ] && exit 0
+host="${ITHACA_HOSTNAME_LABEL:-$(hostname)}"
 label() { [ "$1" = claude ] && echo Claude || echo "Local AI"; }
 case "${1:-}" in
   waiting)
-    stamp="$AD_STATE/pinged-$2-$(printf '%s' "$3" | tr '/:' '__')"
+    stamp="$ITH_STATE/pinged-$2-$(printf '%s' "$3" | tr '/:' '__')"
     [ -f "$stamp" ] && [ $(( $(date +%s) - $(stat -c %Y "$stamp") )) -lt 600 ] && exit 0
     touch "$stamp"
     text=":large_yellow_circle: *$(label "$2")* is waiting for you in *$3* (on $host)" ;;
   finished)
     mins=$(( (${4:-0} + 30) / 60 ))
     text=":white_check_mark: *$(label "$2")* finished in *$3* after ${mins} min (on $host)" ;;
-  test) text=":robot_face: agentdeck pings are working (on $host)" ;;
+  test) text=":robot_face: ithaca pings are working (on $host)" ;;
   *) exit 0 ;;
 esac
 body="$(jq -cn --arg t "$text" '{text: $t}')"

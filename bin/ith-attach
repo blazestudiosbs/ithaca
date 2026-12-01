@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 # What an SSH login runs: join the workspace session, building it first if it isn't running.
-. /opt/agentdeck/bin/ad-lib
-/opt/agentdeck/bin/ad-start
-exec tmux attach -t "=$AD_SESSION"
+. /opt/ithaca/bin/ith-lib
+/opt/ithaca/bin/ith-start
+exec tmux attach -t "=$ITH_SESSION"

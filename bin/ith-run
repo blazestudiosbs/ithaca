@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
-# Starts an agent in the current folder.  ad-run <claude|local> [restore]
+# Starts an agent in the current folder.  ith-run <claude|local> [restore]
 # After a restart ("restore") it continues the last conversation in that project, or starts a new one.
 # Local AI waits for your home models when they're offline (laptop asleep), instead of failing.
 # When the agent exits, its tab chip goes away.
 group="${1:-claude}"; restore="${2:-}"
-. /opt/agentdeck/bin/ad-lib
-export PATH="$HOME/.local/bin:/opt/agentdeck/bin:$PATH"
-proj="$(tmux display -p -t "${TMUX_PANE:-}" '#{@ad_proj}' 2>/dev/null)"
+. /opt/ithaca/bin/ith-lib
+export PATH="$HOME/.local/bin:/opt/ithaca/bin:$PATH"
+proj="$(tmux display -p -t "${TMUX_PANE:-}" '#{@ith_proj}' 2>/dev/null)"
 # Run the agent; if you quit it yourself (not killed by a shutdown), forget it so a restart doesn't reopen it.
-run() { "$@"; code=$?; [ "$code" -lt 128 ] && [ -n "$proj" ] && /opt/agentdeck/bin/ad-go forget "$group" "$proj"; return $code; }
+run() { "$@"; code=$?; [ "$code" -lt 128 ] && [ -n "$proj" ] && /opt/ithaca/bin/ith-go forget "$group" "$proj"; return $code; }
 # After a restart: continue the last conversation. If there's none, it fails within seconds: start fresh.
 resume() {
   local t0; t0=$(date +%s); "$@" --continue; local code=$?
   [ "$code" -ge 128 ] && return $code                                    # shut down again: keep it
   if [ "$code" -ne 0 ] && [ $(( $(date +%s) - t0 )) -lt 10 ]; then run "$@"; return; fi
-  [ -n "$proj" ] && /opt/agentdeck/bin/ad-go forget "$group" "$proj"    # you quit it
+  [ -n "$proj" ] && /opt/ithaca/bin/ith-go forget "$group" "$proj"    # you quit it
 }
 case "$group" in
   claude)
     command -v claude >/dev/null || { echo "Claude Code isn't installed yet. Restart the workspace or run: curl -fsSL https://claude.ai/install.sh | bash"; read -r; exit 1; }
     if [ "$restore" = restore ]; then resume claude; else run claude; fi ;;
   local)
-    if [ -n "${AGENTDECK_OLLAMA_URL:-}" ]; then
-      until curl -s -m 4 -o /dev/null "${AGENTDECK_OLLAMA_URL%/}/api/tags"; do
-        clear; printf '\n  Your home models aren'"'"'t answering at %s.\n  The machine running them may be asleep or off.\n\n  Trying again every 15 seconds. Ctrl+C closes this tab.\n' "$AGENTDECK_OLLAMA_URL"
+    if [ -n "${ITHACA_OLLAMA_URL:-}" ]; then
+      until curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; do
+        clear; printf '\n  Your home models aren'"'"'t answering at %s.\n  The machine running them may be asleep or off.\n\n  Trying again every 15 seconds. Ctrl+C closes this tab.\n' "$ITHACA_OLLAMA_URL"
         sleep 15
       done
-      ad-setup-local >/dev/null 2>&1   # pick up models added since the last start
+      ith-setup-local >/dev/null 2>&1   # pick up models added since the last start
     fi
     if [ "$restore" = restore ]; then resume opencode; else run opencode; fi ;;
 esac

@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
 # Bringing an agent's work into its project, and keeping the agent up to date. Run from the palette, in the
 # tab of the agent you mean.
-#   ad-merge in       commit the agent's open changes, then merge its branch into the project's current branch
-#   ad-merge update   merge the project's current branch into the agent's branch, so it works on the latest
+#   ith-merge in       commit the agent's open changes, then merge its branch into the project's current branch
+#   ith-merge update   merge the project's current branch into the agent's branch, so it works on the latest
 # Never touches a project with uncommitted changes of its own; on a conflict it backs out and says so.
 set -uo pipefail
-. /opt/agentdeck/bin/ad-lib
-ad_load_theme
+. /opt/ithaca/bin/ith-lib
+ith_load_theme
 c() { printf '\033[38;2;%d;%d;%dm' "0x${1:1:2}" "0x${1:3:2}" "0x${1:5:2}"; }
-R=$'\033[0m'; OK="$(c "$AD_GREEN")"; BAD="$(c "$AD_RED")"; DIM="$(c "$AD_DIM")"
+R=$'\033[0m'; OK="$(c "$ITH_GREEN")"; BAD="$(c "$ITH_RED")"; DIM="$(c "$ITH_DIM")"
 done_() { printf '\n%sPress Enter to close.%s' "$DIM" "$R"; read -r _; exit "${1:-0}"; }
 say() { printf '  %s\n' "$*"; }
 
-IFS='|' read -r group proj dir < <(tmux display -p -t "=$AD_SESSION:" '#{@ad_group}|#{@ad_proj}|#{@ad_dir}')
+IFS='|' read -r group proj dir < <(tmux display -p -t "=$ITH_SESSION:" '#{@ith_group}|#{@ith_proj}|#{@ith_dir}')
 case "$group" in claude|local) ;; *) say "Switch to a Claude or Local AI tab first, then run this again."; done_ 1 ;; esac
-main="$AD_PROJECTS/$proj"; branch="agentdeck/$group"
+main="$ITH_PROJECTS/$proj"; branch="ithaca/$group"
 if [ -z "$dir" ] || [ "$dir" = "$main" ]; then
   say "This agent works directly in $proj (no separate copy), so there's nothing to merge."; done_ 0
 fi
-target="$(ad_branch "$main")"
+target="$(ith_branch "$main")"
 [ -n "$target" ] || { say "${BAD}$proj isn't on a branch right now (detached HEAD), so I won't merge into it.$R"; done_ 1; }
 label="$([ "$group" = claude ] && echo Claude || echo 'Local AI')"
-printf '\n  %s%s%s · %s\n\n' "$(c "$AD_ACCENT2")" "$label in $proj" "$R" "$DIM$branch → $target$R"
+printf '\n  %s%s%s · %s\n\n' "$(c "$ITH_ACCENT2")" "$label in $proj" "$R" "$DIM$branch → $target$R"
 
 case "${1:-in}" in
   in)
     if [ -n "$(git -C "$dir" status --porcelain)" ]; then
-      git -C "$dir" add -A && git -C "$dir" commit -q -m "agentdeck: $label work in $proj" \
+      git -C "$dir" add -A && git -C "$dir" commit -q -m "ithaca: $label work in $proj" \
         && say "Saved the agent's open changes as a commit." || { say "${BAD}Couldn't commit the agent's changes.$R"; done_ 1; }
     fi
     if [ -z "$(git -C "$main" log --oneline "$target..$branch" 2>/dev/null)" ]; then

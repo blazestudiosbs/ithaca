@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The command palette (Alt+K): type what you want to do.
+set -uo pipefail
+. /opt/ithaca/bin/ith-lib
+ith_load_theme
+actions=$(cat <<'LIST'
+Open a project in Claude	ith-pick claude
+Open a project in Local AI	ith-pick local
+Show a project's diffs and files in Sidecar	ith-go tab sidecar
+Watch all agents (abtop)	ith-go tab agents
+Go to the shell	ith-go tab shell
+Next project in this tab	ith-go cycle 1
+Previous project in this tab	ith-go cycle -1
+Bring this agent's work into the project	ith-merge in
+Update this agent from the project	ith-merge update
+Stop the agent in this tab	ith-go stop
+Hide or show the shortcut bar	ith-go keys
+Change the colour theme	ith-theme pick
+Refresh the home models list	ith-help models
+Slack pings on or off	ith-help pings
+How do I paste?	ith-help paste
+Open lazygit in this project	tmux new-window -c "$(tmux display -p '#{pane_current_path}')" lazygit
+Watch the server (btop)	tmux new-window btop
+Leave (everything keeps running)	tmux detach-client
+LIST
+)
+choice="$(printf '%s\n' "$actions" | fzf --delimiter='\t' --with-nth=1 --reverse --prompt='do › ' --border=none \
+  --header='Type what you want to do · Enter runs it · Esc closes' \
+  --color="bg:$ITH_BG,bg+:$ITH_SEL,fg:$ITH_TEXT,fg+:$ITH_ACCENT2,hl:$ITH_CYAN,hl+:$ITH_CYAN,header:$ITH_DIM,prompt:$ITH_ACCENT2,pointer:$ITH_ACCENT,info:$ITH_DIM")" || exit 0
+cmd="$(cut -f2 <<<"$choice")"
+case "$cmd" in
+  ith-*) exec /opt/ithaca/bin/$cmd ;;
+  *) eval "$cmd" ;;
+esac

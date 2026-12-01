@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Small helpers the palette runs in its pop-up:  ad-help paste | models | pings
-. /opt/agentdeck/bin/ad-lib
+# Small helpers the palette runs in its pop-up:  ith-help paste | models | pings
+. /opt/ithaca/bin/ith-lib
 pause() { printf '\n  Press Enter to close.'; read -r _; }
 case "${1:-}" in
   paste)
@@ -20,11 +20,11 @@ TXT
     pause ;;
   models)
     printf '\n  Checking your home models…\n\n  '
-    /opt/agentdeck/bin/ad-setup-local; rm -f "$AD_STATE/models"; pause ;;
+    /opt/ithaca/bin/ith-setup-local; rm -f "$ITH_STATE/models"; pause ;;
   pings)
-    if [ -f "$AD_CONF/pings-off" ]; then rm -f "$AD_CONF/pings-off"; msg="Slack pings are on."
-    else touch "$AD_CONF/pings-off"; msg="Slack pings are off."; fi
-    [ -f /etc/agentdeck/slack_webhook ] || [ -n "${AGENTDECK_SLACK_WEBHOOK:-}" ] || msg="$msg (No Slack webhook is set up, so nothing is sent either way.)"
-    printf '\n  %s\n' "$msg"; [ "$msg" = "Slack pings are on." ] && printf '  Test ping: HTTP %s\n' "$(/opt/agentdeck/bin/ad-notify test)"
+    if [ -f "$ITH_CONF/pings-off" ]; then rm -f "$ITH_CONF/pings-off"; msg="Slack pings are on."
+    else touch "$ITH_CONF/pings-off"; msg="Slack pings are off."; fi
+    [ -f /etc/ithaca/slack_webhook ] || [ -n "${ITHACA_SLACK_WEBHOOK:-}" ] || msg="$msg (No Slack webhook is set up, so nothing is sent either way.)"
+    printf '\n  %s\n' "$msg"; [ "$msg" = "Slack pings are on." ] && printf '  Test ping: HTTP %s\n' "$(/opt/ithaca/bin/ith-notify test)"
     pause ;;
 esac
