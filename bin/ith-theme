@@ -18,6 +18,7 @@ apply() {
 case "${1:-apply}" in
   apply) apply ;;
   list) ls /opt/ithaca/themes | sed 's/\.sh$//' ;;
+  follow) rm -f "$ITH_CONF/theme"; /opt/ithaca/bin/ith-status json --fresh >/dev/null; apply ;;
   pick)
     t="$(ls /opt/ithaca/themes | sed 's/\.sh$//' | fzf --reverse --prompt='theme › ' --header='Pick a colour theme')" || exit 0
     echo "$t" > "$ITH_CONF/theme"; apply ;;

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # What an SSH login runs: join the workspace session, building it first if it isn't running.
 . /opt/ithaca/bin/ith-lib
+/opt/ithaca/bin/ith-status json >/dev/null 2>&1   # fresh feed: greeting lines and the dashboard's theme
 /opt/ithaca/bin/ith-start
 exec tmux attach -t "=$ITH_SESSION"

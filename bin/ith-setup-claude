@@ -6,7 +6,9 @@
 #    (added to your own lists, never replacing them)
 #  - the /local command, which hands small jobs to your free home model
 #  - abtop's rate-limit hook, if you don't have a status line of your own
+#  - the read-only home_status tool (MCP), when a status feed is set up
 set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"   # where Claude Code installs itself
 f="$HOME/.claude/settings.json"
 mkdir -p "$HOME/.claude/commands"
 [ -s "$f" ] || echo '{}' > "$f"
@@ -31,6 +33,11 @@ jq '
 # Install /local, or update a copy from before the rename (it called ad-local).
 if [ ! -f "$HOME/.claude/commands/local.md" ] || grep -q 'ad-local' "$HOME/.claude/commands/local.md"; then
   cp /opt/ithaca/config/claude/local.md "$HOME/.claude/commands/local.md"
+fi
+# The read-only home_status tool, when a status feed is set up (ITHACA_STATUS_URL).
+if [ -n "${ITHACA_STATUS_URL:-}" ] && command -v claude >/dev/null; then
+  claude mcp get home-status >/dev/null 2>&1 || claude mcp add --scope user home-status -- /opt/ithaca/bin/ith-mcp-status >/dev/null 2>&1 || true
+  tmp="$(mktemp)"; jq '.permissions.allow = ((.permissions.allow // []) + ["mcp__home-status__home_status"] | unique)' "$f" > "$tmp" && mv "$tmp" "$f"
 fi
 if [ "$(jq -r '.statusLine.command // empty' "$f")" = "" ] && command -v abtop >/dev/null; then
   abtop --setup >/dev/null 2>&1 || true

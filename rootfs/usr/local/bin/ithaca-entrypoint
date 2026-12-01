@@ -9,7 +9,9 @@ home="/home/$user"
 mkdir -p /run/ithaca
 { for v in $(compgen -e | grep -E '^(ITHACA_[A-Z_]+|TZ)$' | grep -v SLACK); do printf 'export %s=%q\n' "$v" "${!v}"; done; } > /run/ithaca/env
 chmod 644 /run/ithaca/env
-[ -f /etc/ithaca/slack_webhook ] && chown "$user:$user" /etc/ithaca/slack_webhook && chmod 600 /etc/ithaca/slack_webhook
+for secret in slack_webhook status_token; do   # private files: yours only
+  [ -f "/etc/ithaca/$secret" ] && chown "$user:$user" "/etc/ithaca/$secret" && chmod 600 "/etc/ithaca/$secret"
+done
 
 # Host key: made once and kept in /etc/ithaca (a mounted folder), so the fingerprint your machines trust
 # survives rebuilds.

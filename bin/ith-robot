@@ -36,5 +36,6 @@ lines=(
   "    ${A}▀▀ ▀▀${R}"
 )
 printf '%s\n' "${lines[@]}"
-[ -x /opt/ithaca/bin/ith-greeting-extra ] && /opt/ithaca/bin/ith-greeting-extra
+# Lines from your status feed (ITHACA_STATUS_URL), if you have one: last night's results and the like.
+/opt/ithaca/bin/ith-status greeting 2>/dev/null | while IFS= read -r line; do printf '                   %s%s%s\n' "$D" "$line" "$R"; done
 true

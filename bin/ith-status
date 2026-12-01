@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# The optional status feed: a URL (ITHACA_STATUS_URL) that returns
+#   {"greeting": ["a plain line", ...], "theme": "holo", "details": {...}}
+# read with the token in /etc/ithaca/status_token. Ithaca uses it for the robot's greeting, to follow your
+# dashboard's colour theme, and for Claude's read-only home_status tool.
+#   ith-status json [--fresh]   the feed (cached for a minute)
+#   ith-status greeting         its greeting lines
+#   ith-status theme            its theme
+# The token is passed to curl on a file descriptor, never on the command line, and never printed.
+. /opt/ithaca/bin/ith-lib
+url="${ITHACA_STATUS_URL:-}"; [ -n "$url" ] || exit 0
+cache="$ITH_STATE/status.json"
+fetch() {
+  local tok; tok="$(cat /etc/ithaca/status_token 2>/dev/null)"; [ -n "$tok" ] || return 1
+  curl -sf -m 8 -H @<(printf 'Authorization: Bearer %s\n' "$tok") "$url" -o "$cache.tmp" && jq -e . "$cache.tmp" >/dev/null 2>&1 \
+    && mv "$cache.tmp" "$cache"
+}
+if [ "${2:-}" = --fresh ] || [ ! -s "$cache" ] || [ $(( $(date +%s) - $(stat -c %Y "$cache") )) -gt 60 ]; then fetch; fi
+[ -s "$cache" ] || exit 0
+case "${1:-json}" in
+  json) cat "$cache" ;;
+  greeting) jq -r '.greeting[]? // empty' "$cache" ;;
+  theme) jq -r '.theme // empty' "$cache" ;;
+esac

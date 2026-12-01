@@ -16,6 +16,7 @@ Update this agent from the project	ith-merge update
 Stop the agent in this tab	ith-go stop
 Hide or show the shortcut bar	ith-go keys
 Change the colour theme	ith-theme pick
+Follow my dashboard's colour theme	ith-theme follow
 Refresh the home models list	ith-help models
 Slack pings on or off	ith-help pings
 How do I paste?	ith-help paste

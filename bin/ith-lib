@@ -14,7 +14,18 @@ ITH_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ithaca"
 ITH_PROJECTS="${ITHACA_PROJECTS:-$HOME/projects}"
 mkdir -p "$ITH_STATE" "$ITH_CONF" 2>/dev/null || true
 
-ith_theme_name() { cat "$ITH_CONF/theme" 2>/dev/null || echo "${ITHACA_THEME:-holo}"; }
+# The theme: the one you picked (Alt+K → Change the colour theme), else your dashboard's from the status feed
+# (mapped to the nearest of Ithaca's themes), else ITHACA_THEME.
+ith_theme_name() {
+  local t; t="$(cat "$ITH_CONF/theme" 2>/dev/null)"
+  if [ -z "$t" ] && [ -s "$ITH_STATE/status.json" ]; then
+    case "$(jq -r '.theme // empty' "$ITH_STATE/status.json" 2>/dev/null)" in
+      holo|lavender|neon) t=holo ;; ocean|arctic) t=ocean ;; rose|sakura|crimson|sunset|blaze) t=rose ;;
+      emerald|terminal) t=emerald ;; graphite|ninja|gold) t=graphite ;;
+    esac
+  fi
+  echo "${t:-${ITHACA_THEME:-holo}}"
+}
 ith_load_theme() {
   local t; t="$(ith_theme_name)"
   [ -f "$ITH_HOME/themes/$t.sh" ] || t=holo

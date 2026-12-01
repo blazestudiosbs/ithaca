@@ -24,6 +24,8 @@ services:
       ITHACA_MODELS_LABEL: ${ITHACA_MODELS_LABEL:-models}
       ITHACA_WORKTREES: ${ITHACA_WORKTREES:-on}
       ITHACA_PING_AFTER: ${ITHACA_PING_AFTER:-120}
+      # Optional status feed from your own dashboard (read-only); its token goes in data/etc/status_token.
+      ITHACA_STATUS_URL: ${ITHACA_STATUS_URL:-}
     volumes:
       - ${ITHACA_DATA:-./data}/home:/home/${ITHACA_USER:-dev}
       - ${ITHACA_PROJECTS:-./data/projects}:/home/${ITHACA_USER:-dev}/projects
