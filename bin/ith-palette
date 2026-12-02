@@ -9,6 +9,7 @@ Open a project in Local AI	ith-pick local
 Show a project's diffs and files in Sidecar	ith-go tab sidecar
 Watch all agents (abtop)	ith-go tab agents
 Go to the shell	ith-go tab shell
+Ask a question (general assistant)	ith-go tab ask
 Next project in this tab	ith-go cycle 1
 Previous project in this tab	ith-go cycle -1
 Bring this agent's work into the project	ith-merge in

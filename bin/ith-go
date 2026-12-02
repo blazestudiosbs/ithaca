@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Moving around the workspace.
-#   ith-go tab <claude|local|sidecar|agents|shell> [client]   show a tab (opens the picker if an agent tab is empty)
+#   ith-go tab <claude|local|sidecar|agents|shell|ask> [client]  show a tab (opens the picker if an agent tab is empty)
 #   ith-go open <claude|local|sidecar> <project> [restore]    open a project in a tab, or jump to it if it's there
 #   ith-go cycle <1|-1>                                       next / previous project in the current tab
 #   ith-go click <range> [client]                             a click on the top bar
@@ -9,6 +9,7 @@
 #   ith-go forget <claude|local> <project>                    drop a project you closed from that list
 #   ith-go stop                                               close the agent in front
 #   ith-go keys                                               hide or show the shortcut bar
+#   ith-go layout                                             phone buttons on while a phone is connected (tmux hook)
 set -uo pipefail
 . /opt/ithaca/bin/ith-lib
 
@@ -26,6 +27,7 @@ make_fixed() { # group -> window id
   local id
   case "$1" in
     agents)  id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n agents abtop) ;;
+    ask)     id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n ask /opt/ithaca/bin/ith-ask) ;;
     sidecar) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n sidecar -c "$(ith_proj_dir "$(cat "$ITH_STATE/last_project" 2>/dev/null)")" sidecar) ;;
     *)       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n shell -e ITH_GREET=1) ;;
   esac
@@ -86,6 +88,13 @@ case "${1:-}" in
       tab:*)  "$0" tab "${range#tab:}" "$client" ;;
       win:*)  tmux select-window -t "${range#win:}" ;;
       pick:*) picker "${range#pick:}" "$client" ;;
+      act:menu) c=(); [ -n "$client" ] && c=(-c "$client")
+                tmux display-popup "${c[@]}" -E -w 90% -h 75% -T " What do you want to do? " /opt/ithaca/bin/ith-palette ;;
+      act:prev) "$0" cycle -1 ;;
+      act:next) "$0" cycle 1 ;;
+      act:scrollexit) [ "$(tmux display -p -t "=$ITH_SESSION:" '#{pane_in_mode}')" = 1 ] && tmux send-keys -t "=$ITH_SESSION:" -X cancel ;;
+      send:*) tmux send-keys -t "=$ITH_SESSION:" "${range#send:}" ;;
+      type:*) tmux send-keys -t "=$ITH_SESSION:" -l "${range#type:}"; tmux send-keys -t "=$ITH_SESSION:" Enter ;;
     esac ;;
 
   remember)
@@ -108,8 +117,20 @@ case "${1:-}" in
     esac ;;
 
   keys)
-    if [ "$(tmux show -gv pane-border-status)" = off ]; then tmux set -g pane-border-status bottom; else tmux set -g pane-border-status off; fi ;;
+    if [ "$(tmux show -gqv @ith_keys_hidden)" = 1 ]; then tmux set -g @ith_keys_hidden 0; else tmux set -g @ith_keys_hidden 1; fi
+    "$0" layout ;;
 
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  layout)   # a phone (under 80 columns) gets the button line; the bottom bar only shows on a wider screen
+    sleep 0.3   # let a detaching client leave the list first
+    widths="$(tmux list-clients -F '#{client_width}' 2>/dev/null | sort -n)"
+    min="$(head -1 <<<"$widths")"; max="$(tail -1 <<<"$widths")"
+    if [ -n "$min" ] && [ "$min" -lt 80 ]; then tmux set -g status 3; else tmux set -g status 2; fi
+    if [ "$(tmux show -gqv @ith_keys_hidden)" = 1 ] || { [ -n "$max" ] && [ "$max" -lt 80 ]; }; then
+      tmux set -g pane-border-status off
+    else
+      tmux set -g pane-border-status bottom
+    fi ;;
+
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 ith_refresh

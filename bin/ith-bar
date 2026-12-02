@@ -2,8 +2,10 @@
 # The top bar, drawn by tmux every couple of seconds.
 #   ith-bar tabs  <client width> <current window id> <current pane path>
 #   ith-bar chips <client width> <current window id>
+#   ith-bar buttons <client width> <current window id> <pane in copy mode 0|1>
 # Line 1: the robot, the five tabs (clickable) and, on the right, project, branch, agent state and time.
 # Line 2: one chip per project running in the current tab, plus "+ project".
+# Line 3 (only while a phone is connected): buttons to tap instead of Alt keys.
 # Under 80 columns (a phone) both lines shrink to icons and numbers.
 set -uo pipefail
 . /opt/ithaca/bin/ith-lib
@@ -36,7 +38,7 @@ if [ "$what" = tabs ]; then
   elif [ "${gstate[claude]}" = working ] || [ "${gstate[local]}" = working ]; then face="◕‿◕"; fi
   out="#[bg=$ITH_ACCENT,fg=$ITH_BG,bold] $face $([ $narrow = 1 ] || echo "$ITH_SESSION ")#[default]"
   n=0
-  for t in claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell; do
+  for t in claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask; do
     n=$((n + 1)); g="${t%%:*}"; label="${t#*:}"
     mark=""; case "$g" in claude|local) [ "${gstate[$g]}" != idle ] && mark=" $(dot "${gstate[$g]}")";; esac
     [ $narrow = 1 ] && label=""
@@ -70,6 +72,24 @@ if [ "$what" = tabs ]; then
   exit 0
 fi
 
+if [ "$what" = buttons ]; then
+  inmode="${4:-0}"
+  btn() { printf '#[range=user|%s]#[bg=%s,fg=%s,bold] %s #[norange]#[bg=%s] ' "$1" "$2" "$ITH_BG" "$3" "$ITH_BG"; }
+  out="#[bg=$ITH_BG] "
+  [ "$inmode" = 1 ] && out+="$(btn act:scrollexit "$ITH_AMBER" "✕ Exit scroll")"
+  out+="$(btn act:menu "$ITH_CYAN" "☰ Menu")"
+  case "$curgroup" in
+    claude|local)
+      out+="$(btn "pick:$curgroup" "$ITH_CYAN" "+ Project")$(btn act:prev "$ITH_DIM" "◀")$(btn act:next "$ITH_DIM" "▶")"
+      if [ "$curgroup" = claude ]; then out+="$(btn send:Escape "$ITH_ACCENT2" "Esc")$(btn send:BTab "$ITH_ACCENT2" "⇧Tab")"
+      else out+="$(btn send:Tab "$ITH_ACCENT2" "Plan/Build")$(btn send:Escape "$ITH_ACCENT2" "Esc")"; fi ;;
+    ask) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn type:/new "$ITH_ACCENT2" "New chat")" ;;
+    *)   out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn tab:ask "$ITH_ACCENT2" "Ask")" ;;
+  esac
+  printf '%s' "$out"
+  exit 0
+fi
+
 # chips
 out="#[bg=$ITH_BG] "
 case "$curgroup" in
@@ -89,6 +109,7 @@ case "$curgroup" in
     out+="#[range=user|pick:$curgroup]#[fg=$ITH_CYAN] + project$([ $narrow = 1 ] || echo '  Alt+P') #[norange]" ;;
   sidecar) out+="#[fg=$ITH_DIM]Sidecar: diffs, files and sessions for the project you're working on. Alt+P → Ctrl+S shows another project here." ;;
   agents)  out+="#[fg=$ITH_DIM]abtop: every agent with its tokens, context and processes. Enter jumps to one." ;;
+  ask)     out+="#[fg=$ITH_DIM]Ask anything, free on your home models. /claude <question> hands a hard one to Claude." ;;
   *)       out+="#[fg=$ITH_DIM]Your shell. Alt+P opens a project in an agent; Alt+K does anything else." ;;
 esac
 printf '%s' "$out"

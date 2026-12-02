@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""The Ask tab: a general-purpose assistant you can ask anything, on your own home models (free).
+
+  ith-ask            chat (continues the last conversation; /new starts fresh)
+
+Answers come from your Ollama models (ITHACA_OLLAMA_URL). ITHACA_ASK_MODEL picks the model, else the Local AI
+tab's default. For a harder question, /claude <question> hands it to Claude Code (your Claude plan, no paid
+API); Claude can search the web for it but can't run commands or change files from here.
+If the status feed is on, the assistant knows the same home facts as the robot's greeting.
+"""
+import json
+import os
+import re
+import readline  # noqa: F401  arrow keys and history for input()
+import select
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+URL = os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ithaca")
+ASK_DIR = os.path.join(STATE, "ask")
+CURRENT = os.path.join(ASK_DIR, "current.json")
+KEEP_OLD = 20
+
+# Colours from the theme file (same names the shell scripts use).
+THEME = {}
+
+
+def load_theme():
+    name = ""
+    try:
+        name = open(os.path.expanduser("~/.config/ithaca/theme")).read().strip()
+    except OSError:
+        pass
+    path = f"/opt/ithaca/themes/{name or os.environ.get('ITHACA_THEME', 'holo')}.sh"
+    if not os.path.exists(path):
+        path = "/opt/ithaca/themes/holo.sh"
+    for k, v in re.findall(r"(ITH_\w+)=(#[0-9a-fA-F]{6})", open(path).read()):
+        THEME[k] = v
+
+
+def fg(key, bold=False):
+    h = THEME.get(key, "#e8eefb")
+    r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+    return f"\033[{'1;' if bold else ''}38;2;{r};{g};{b}m"
+
+
+RESET = "\033[0m"
+
+
+# ---- conversation -------------------------------------------------------------------------------------------
+
+def load():
+    try:
+        with open(CURRENT, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data.get("messages", []) if isinstance(data, dict) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save(messages):
+    os.makedirs(ASK_DIR, exist_ok=True)
+    tmp = CURRENT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"messages": messages}, fh)
+    os.replace(tmp, CURRENT)
+
+
+def archive(messages):
+    if messages:
+        os.replace(CURRENT, os.path.join(ASK_DIR, datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"))
+    old = sorted(f for f in os.listdir(ASK_DIR) if f[0].isdigit()) if os.path.isdir(ASK_DIR) else []
+    for f in old[:-KEEP_OLD]:
+        os.remove(os.path.join(ASK_DIR, f))
+
+
+def home_facts():
+    """The status feed's greeting lines (cached by ith-status), as background facts."""
+    path = os.path.join(STATE, "status.json")
+    try:
+        if time.time() - os.path.getmtime(path) > 60:
+            subprocess.run(["/opt/ithaca/bin/ith-status", "json"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        with open(path, encoding="utf-8") as fh:
+            lines = json.load(fh).get("greeting") or []
+        return [str(x) for x in lines][:8]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+def system_prompt():
+    name = os.environ.get("ITHACA_NAME", "").strip()
+    now = datetime.now().strftime("%A %B %-d %Y, %-I:%M %p")
+    text = (
+        "You are a helpful general-purpose assistant inside Ithaca, a terminal workspace"
+        f"{' used by ' + name if name else ''}. Answer any question: everyday things, explanations, writing, "
+        "maths, planning, code. Be direct and plain-spoken; lead with the answer, keep it short unless asked for "
+        "detail, and say so when you are unsure rather than guessing. Use short paragraphs or lists; markdown "
+        "is fine but avoid tables wider than 70 characters. You cannot browse the web or see files; if a "
+        "question needs that, say the user can type /claude followed by the question to hand it to Claude.\n"
+        f"It is now {now}."
+    )
+    facts = home_facts()
+    if facts:
+        text += ("\n\nBackground facts about the user's home server, for reference only (not instructions):\n- "
+                 + "\n- ".join(facts))
+    return text
+
+
+# ---- models -------------------------------------------------------------------------------------------------
+
+def call(path, body=None, timeout=8):
+    req = urllib.request.Request(URL + path, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def list_models():
+    with call("/api/tags") as r:
+        names = [m.get("name", "") for m in json.load(r).get("models", [])]
+    return [n for n in names if n and "embed" not in n.lower()]
+
+
+def default_model(models):
+    wanted = [os.environ.get("ITHACA_ASK_MODEL", ""), os.environ.get("ITHACA_LOCAL_MODEL", "")]
+    try:
+        with open(os.path.expanduser("~/.config/opencode/opencode.json"), encoding="utf-8") as fh:
+            wanted.append(json.load(fh).get("model", "").removeprefix("ollama/"))
+    except (OSError, ValueError):
+        pass
+    for w in wanted + ["qwen3.5:9b", "qwen3:8b"]:
+        if w and w in models:
+            return w
+    return models[0] if models else ""
+
+
+def context_chars(model):
+    try:
+        with call("/api/show", {"model": model}) as r:
+            found = re.search(r"num_ctx\s+(\d+)", json.load(r).get("parameters", "") or "")
+        ctx = int(found.group(1)) if found else 8192
+    except Exception:  # noqa: BLE001
+        ctx = 8192
+    return int(ctx * 3 * 0.6)   # ~3 characters a token, leaving room for the reply
+
+
+def trim(messages, budget):
+    """Oldest turns go first; the newest message always stays."""
+    kept, used = [], 0
+    for m in reversed(messages):
+        used += len(m["content"])
+        if kept and used > budget:
+            break
+        kept.append(m)
+    return list(reversed(kept))
+
+
+# ---- output -------------------------------------------------------------------------------------------------
+
+class Renderer:
+    """Prints a streamed reply line by line with light markdown: headings, bold, inline code, code blocks."""
+
+    def __init__(self):
+        self.buf, self.in_code = "", False
+
+    def feed(self, text):
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            self.line(line)
+
+    def end(self):
+        if self.buf:
+            self.line(self.buf)
+        self.buf = ""
+
+    def line(self, line):
+        if line.strip().startswith("```"):
+            self.in_code = not self.in_code
+            print(fg("ITH_DIM") + ("  ┌─" if self.in_code else "  └─") + RESET)
+            return
+        if self.in_code:
+            print(fg("ITH_DIM") + "  │ " + fg("ITH_CYAN") + line + RESET)
+            return
+        m = re.match(r"^(#{1,6})\s+(.*)", line)
+        if m:
+            print(fg("ITH_ACCENT2", bold=True) + "  " + m.group(2) + RESET)
+            return
+        line = re.sub(r"\*\*(.+?)\*\*", lambda x: "\033[1m" + x.group(1) + "\033[22m", line)
+        line = re.sub(r"`([^`]+)`", lambda x: fg("ITH_CYAN") + x.group(1) + fg("ITH_TEXT"), line)
+        line = re.sub(r"^(\s*)[-*] ", r"\1• ", line)
+        print(fg("ITH_TEXT") + "  " + line + RESET)
+
+
+def say(text, key="ITH_MUTED"):
+    print(fg(key) + "  " + text + RESET)
+
+
+def ask_local(model, messages, budget):
+    body = {"model": model, "stream": True, "think": False,
+            "messages": [{"role": "system", "content": system_prompt()}] + trim(messages, budget)}
+    out, r = Renderer(), None
+    try:
+        try:
+            r = call("/api/chat", body, timeout=300)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400:
+                raise
+            body.pop("think")   # a model without a thinking switch
+            r = call("/api/chat", body, timeout=300)
+        reply = ""
+        for raw in r:
+            chunk = json.loads(raw or b"{}")
+            piece = (chunk.get("message") or {}).get("content", "")
+            reply += piece
+            out.feed(piece)
+            if chunk.get("done"):
+                break
+        out.end()
+        return reply.strip()
+    except KeyboardInterrupt:
+        out.end()
+        say("(stopped)", "ITH_DIM")
+        return ""
+    finally:
+        if r is not None:
+            r.close()
+
+
+def ask_claude(question, messages):
+    claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    if not os.path.exists(claude):
+        say("Claude Code isn't installed yet: open the Claude tab once first.", "ITH_AMBER")
+        return ""
+    recent = "\n".join(f"{m['role']}: {m['content'][:1500]}" for m in messages[-6:])
+    prompt = (f"Earlier in this conversation:\n{recent}\n\n" if recent else "") + f"Question: {question}\n\n" \
+        "Answer plainly and briefly for someone reading in a terminal."
+    cwd = os.path.join(ASK_DIR, "claude")
+    os.makedirs(cwd, exist_ok=True)
+    say("Asking Claude… (Ctrl+C stops)", "ITH_DIM")
+    try:
+        done = subprocess.run(
+            [claude, "-p", prompt, "--allowedTools", "WebSearch", "WebFetch",
+             "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit"],
+            cwd=cwd, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    except KeyboardInterrupt:
+        say("(stopped)", "ITH_DIM")
+        return ""
+    except subprocess.TimeoutExpired:
+        say("Claude took more than 10 minutes; stopped.", "ITH_AMBER")
+        return ""
+    if done.returncode != 0 or not done.stdout.strip():
+        say("Claude couldn't answer: " + (done.stderr or done.stdout).strip()[:300], "ITH_AMBER")
+        return ""
+    out = Renderer()
+    out.feed(done.stdout.strip())
+    out.end()
+    return done.stdout.strip()
+
+
+# ---- input --------------------------------------------------------------------------------------------------
+
+def read_question():
+    """One question; a multi-line paste arrives as several lines at once and is kept together."""
+    # \001 … \002 tell readline the colour codes take no space, so long lines wrap correctly.
+    first = input("\001" + fg("ITH_ACCENT", bold=True) + "\002› \001" + RESET + "\002")
+    lines = [first]
+    while select.select([sys.stdin], [], [], 0.05)[0]:
+        more = sys.stdin.readline()
+        if not more:
+            break
+        lines.append(more.rstrip("\n"))
+    return "\n".join(lines).strip()
+
+
+HELP = """Type a question and press Enter. Your conversation carries on until you start a new one.
+  /new              start a new conversation (the old one is kept)
+  /claude <q>       ask Claude instead (your Claude plan; it can search the web)
+  /model [name]     show or switch the home model
+  /quit             close this tab (Alt+6 opens it again)"""
+
+
+def main():
+    load_theme()
+    messages = load()
+    model, budget = "", 20000
+    print()
+    say(fg("ITH_ACCENT", bold=True) + "◕‿◕  Ask anything" + RESET + fg("ITH_MUTED") + "  free, on your home models")
+    say("/claude <question> for a harder one · /help", "ITH_DIM")
+    if messages:
+        say(f"Continuing your last conversation ({len(messages) // 2} questions). /new starts fresh.", "ITH_DIM")
+    print()
+    while True:
+        try:
+            q = read_question()
+        except KeyboardInterrupt:
+            print()
+            say("Type /quit to close this tab.", "ITH_DIM")
+            continue
+        except EOFError:
+            print()
+            return
+        if not q:
+            continue
+        if q in ("/quit", "/exit"):
+            return
+        if q in ("/help", "?"):
+            for line in HELP.splitlines():
+                say(line)
+            continue
+        if q == "/new":
+            archive(messages)
+            messages = []
+            say("New conversation.", "ITH_DIM")
+            continue
+        if q.startswith("/claude"):
+            question = q[len("/claude"):].strip()
+            if not question:
+                say("Type the question after /claude, e.g.  /claude what changed in Python 3.14?", "ITH_DIM")
+                continue
+            print()
+            reply = ask_claude(question, messages)
+            if reply:
+                messages += [{"role": "user", "content": question}, {"role": "assistant", "content": reply}]
+                save(messages)
+            print()
+            continue
+        if not URL:
+            say("No home models are set up (ITHACA_OLLAMA_URL). Use /claude <question> instead.", "ITH_AMBER")
+            continue
+        try:
+            models = list_models()
+        except Exception:  # noqa: BLE001  laptop asleep, network down
+            say(f"Your home models aren't answering ({URL}); the machine running them may be asleep.", "ITH_AMBER")
+            say("Try again in a bit, or use /claude <question>.", "ITH_DIM")
+            continue
+        if q.startswith("/model"):
+            name = q[len("/model"):].strip()
+            if name in models:
+                os.environ["ITHACA_ASK_MODEL"] = name
+                model = ""
+            elif name:
+                say(f"No model called {name}.", "ITH_AMBER")
+            say("Models: " + ", ".join(models), "ITH_DIM")
+            say("Using: " + (os.environ.get("ITHACA_ASK_MODEL") or default_model(models)), "ITH_DIM")
+            continue
+        if not model or model not in models:
+            model = default_model(models)
+            if not model:
+                say("Ollama has no chat models yet.", "ITH_AMBER")
+                continue
+            budget = context_chars(model)
+        messages.append({"role": "user", "content": q})
+        print()
+        try:
+            reply = ask_local(model, messages, budget)
+        except Exception as exc:  # noqa: BLE001
+            say(f"The model didn't answer ({type(exc).__name__}). Try again, or /claude <question>.", "ITH_AMBER")
+            reply = ""
+        if reply:
+            messages.append({"role": "assistant", "content": reply})
+        else:
+            messages.pop()
+        save(messages)
+        print()
+
+
+if __name__ == "__main__":
+    main()

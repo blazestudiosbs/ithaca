@@ -19,7 +19,7 @@ laptop to desktop to phone.
 
 <img src="docs/screenshots/phone.png" alt="The phone layout: numbered tabs and a compact shortcut bar" width="360" align="right">
 
-On a phone (under 80 columns) the tabs shrink to numbers and the shortcut bar keeps only the essentials.
+On a phone (under 80 columns) the tabs shrink to numbers and a row of buttons to tap replaces the Alt keys.
 The screenshots use made-up demo projects; Claude Code is on its first-run screen.
 <br clear="right">
 
@@ -32,6 +32,7 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
 | **3 Sidecar** | [Sidecar](https://github.com/marcus/sidecar): git diffs, files and conversations for the project you're in. It follows the project you're working on. |
 | **4 Agents** | [abtop](https://github.com/graykode/abtop): every agent with its tokens, context, processes and ports. Enter jumps to one. |
 | **5 Shell** | zsh with a two-line [Starship](https://starship.rs) prompt, fzf, zoxide, eza, bat, [lazygit](https://github.com/jesseduffield/lazygit) and btop. |
+| **6 Ask** | A general-purpose assistant for any question, free on your home models (it knows the status feed's facts). `/claude <question>` hands a harder one to Claude Code, which can search the web but can't run commands or change files from there. `/new` starts a fresh conversation. |
 
 - **Projects**: each folder in your projects folder can be open in Claude, Local AI or both. The second line of
   the top bar lists what's open in the current tab, with a dot for working (●), waiting for you (◐) or idle (○).
@@ -48,7 +49,7 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
   own lists, never replacing them.
 - **Slack pings** when an agent is waiting for you, or finishes a turn that took more than two minutes.
 - **Restarts**: what was open comes back, each agent continuing its last conversation.
-- **Phones**: under 80 columns the bars shrink to numbers and icons.
+- **Phones**: under 80 columns the bars shrink to numbers and icons, and a row of buttons appears under the tabs to tap instead of Alt keys: Menu, + Project, previous/next project, Esc, Shift+Tab, and *Exit scroll* when a stray swipe has put the screen in scroll mode. Every tab, chip and button can be tapped.
 - **Themes**: holo, ocean, rose, emerald, graphite (`ith-theme pick`, or Alt+K → Change the colour theme).
 
 ## Keys
@@ -58,7 +59,7 @@ Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's sett
 | Keys | Does |
 | --- | --- |
 | Alt+K | the command palette: type what you want to do |
-| Alt+1 … Alt+5 | tabs (or click / tap them) |
+| Alt+1 … Alt+6 | tabs (or click / tap them) |
 | Alt+P | project picker. Enter opens in this tab, Ctrl+O in Claude, Ctrl+L in Local AI, Ctrl+S in Sidecar |
 | Alt+← / Alt+→ | previous / next project in this tab (or click a project) |
 | Alt+/ | hide or show the shortcut bar |
