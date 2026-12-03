@@ -63,9 +63,10 @@ if [ "$what" = tabs ]; then
       none) ;;
       *) right+="#[fg=$ITH_DIM]${ITHACA_MODELS_LABEL:-models} ○ " ;;
     esac
-    # Claude's 5-hour limit, from abtop's status-line hook.
-    rl="$(jq -r 'select(.updated_at > (now - 21600)) | .five_hour.used_percentage // empty' "$HOME/.claude/abtop-rate-limits.json" 2>/dev/null)"
-    [ -n "$rl" ] && right+="#[fg=$ITH_MUTED]5h $(printf '%.0f' "$rl")% "
+    # Claude's limits as one layered bar (5-hour, weekly, monthly when budgeted), from ith-usage.
+    rl="$(ITH_CYAN=$ITH_CYAN ITH_ACCENT=$ITH_ACCENT ITH_PINK=$ITH_PINK ITH_DIM=$ITH_DIM ITH_RED=$ITH_RED \
+          /opt/ithaca/bin/ith-usage bar --tmux 2>/dev/null)"
+    [ -n "$rl" ] && right+="$rl "
   fi
   right+="#[fg=$ITH_TEXT]$(date '+%-I:%M %p') "
   printf '%s#[align=right]%s' "$out" "$right"

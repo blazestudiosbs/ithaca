@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Claude usage against your plan's limits, and what the home models took off it.
+
+  ith-usage            the full picture (Alt+K -> "Claude usage")
+  ith-usage bar        one short line (add --tmux for the top bar: one layered bar, a colour per limit)
+  ith-usage json       the same as JSON (for the status feed or scripts)
+
+Limits: Claude Code tells its status line how much of the 5-hour and the weekly limit is used; abtop's
+status-line hook saves that to ~/.claude/abtop-rate-limits.json. That is the only source, so a reading is
+as fresh as the last time a real Claude session drew its status line. Once a limit's reset time has passed,
+it reads 0% until the next reading.
+
+Month: counted here from Claude Code's own session logs (real Claude sessions and hand-offs) and the
+router's log (requests the home models answered). Plans publish no monthly cap, so there's no percentage
+unless you set ITHACA_MONTHLY_BUDGET (in API-equivalent dollars, the figure Claude Code reports).
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import sys
+import time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("ITH_STATE") or os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "ithaca")
+LIMIT_FILES = [os.path.join(HOME, ".claude", "abtop-rate-limits.json"), os.path.join(HOME, ".claude-local", "abtop-rate-limits.json")]
+CACHE = os.path.join(STATE, "usage-month.json")
+
+
+def limits(now: float | None = None) -> dict:
+    """{"five_hour": {...}, "seven_day": {...}, "as_of": epoch} from the freshest reading that has limits."""
+    now = now or time.time()
+    best = {}
+    for path in LIMIT_FILES:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if (data.get("five_hour") or data.get("seven_day")) and data.get("updated_at", 0) > best.get("updated_at", 0):
+            best = data
+    out = {"as_of": best.get("updated_at")}
+    for key in ("five_hour", "seven_day"):
+        item = best.get(key)
+        if not item:
+            continue
+        used, resets = float(item.get("used_percentage") or 0), int(item.get("resets_at") or 0)
+        if resets and resets <= now:     # that window has rolled over since the reading
+            out[key] = {"used": 0.0, "resets_at": None, "rolled_over": True}
+        else:
+            out[key] = {"used": used, "resets_at": resets or None, "rolled_over": False}
+    return out
+
+
+def month_usage(now: float | None = None) -> dict:
+    """This calendar month: real Claude (by model) from session logs, and home-model requests from the router."""
+    now = now or time.time()
+    month = datetime.fromtimestamp(now).strftime("%Y-%m")
+    files = sorted(glob.glob(os.path.join(HOME, ".claude", "projects", "*", "*.jsonl")))
+    stamp = [month] + [f"{f}:{int(os.path.getmtime(f))}:{os.path.getsize(f)}" for f in files]
+    route_log = os.path.join(STATE, "route.jsonl")
+    if os.path.exists(route_log):
+        stamp.append(f"route:{int(os.path.getmtime(route_log))}")
+    try:
+        with open(CACHE, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        if cached.get("stamp") == stamp:
+            return cached["usage"]
+    except (OSError, ValueError, KeyError):
+        pass
+    seen, models = set(), {}
+    for path in files:
+        try:
+            if datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m") < month:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"assistant"' not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    msg = entry.get("message") or {}
+                    model = str(msg.get("model") or "")
+                    if entry.get("type") != "assistant" or not model.startswith("claude") or not str(entry.get("timestamp", "")).startswith(month):
+                        continue
+                    key = msg.get("id") or entry.get("uuid")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    u = msg.get("usage") or {}
+                    row = models.setdefault(model, {"replies": 0, "input": 0, "cache_read": 0, "cache_write": 0, "output": 0})
+                    row["replies"] += 1
+                    row["input"] += int(u.get("input_tokens") or 0)
+                    row["cache_read"] += int(u.get("cache_read_input_tokens") or 0)
+                    row["cache_write"] += int(u.get("cache_creation_input_tokens") or 0)
+                    row["output"] += int(u.get("output_tokens") or 0)
+        except OSError:
+            continue
+    local = {"requests": 0, "handed_to_claude": 0, "handoff_runs": 0, "handoff_usd": 0.0}
+    try:
+        with open(route_log, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not str(r.get("t", "")).startswith(month):
+                    continue
+                if r.get("route") in ("main", "small"):
+                    local["requests"] += 1
+                elif r.get("route") == "claude":
+                    local["handed_to_claude"] += 1
+                elif r.get("route") == "claude-run":
+                    local["handoff_runs"] += 1
+                    local["handoff_usd"] += float(r.get("cost_usd") or 0)
+    except OSError:
+        pass
+    usage = {"month": month, "claude": models, "local": local}
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(CACHE + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump({"stamp": stamp, "usage": usage}, fh)
+        os.replace(CACHE + ".tmp", CACHE)
+    except OSError:
+        pass
+    return usage
+
+
+def until(epoch: int | None, now: float | None = None) -> str:
+    if not epoch:
+        return ""
+    left = max(0, int(epoch - (now or time.time())))
+    days, rest = divmod(left, 86400)
+    hours, rest = divmod(rest, 3600)
+    return f"{days}d {hours}h" if days else f"{hours}h {rest // 60:02d}m"
+
+
+def ago(epoch: int | None, now: float | None = None) -> str:
+    if not epoch:
+        return "never"
+    secs = int((now or time.time()) - epoch)
+    return "just now" if secs < 90 else f"{secs // 60} min ago" if secs < 5400 else f"{secs // 3600} h ago" if secs < 172800 else f"{secs // 86400} days ago"
+
+
+COLORS = {"5h": "ITH_CYAN", "wk": "ITH_ACCENT", "mo": "ITH_PINK"}      # theme names; one colour per limit
+ANSI = {"ITH_CYAN": "38;5;51", "ITH_ACCENT": "38;5;141", "ITH_PINK": "38;5;211", "ITH_DIM": "38;5;60"}
+
+
+def layers(now: float | None = None) -> list[tuple[str, float]]:
+    """[(label, percent)] for each limit with a reading: 5h, wk, and mo when a monthly budget is set."""
+    lim, out = limits(now), []
+    for key, label in (("five_hour", "5h"), ("seven_day", "wk")):
+        if key in lim:
+            out.append((label, lim[key]["used"]))
+    budget = os.environ.get("ITHACA_MONTHLY_BUDGET")
+    if budget:
+        try:
+            out.append(("mo", month_usage(now)["local"]["handoff_usd"] / float(budget) * 100))
+        except (ValueError, ZeroDivisionError):
+            pass
+    return out
+
+
+def cells(items: list[tuple[str, float]], width: int) -> list[str | None]:
+    """One bar for all limits: the largest is laid down first and each smaller one on top of it, so every
+    cell shows the colour of the smallest limit that reaches it (None = empty)."""
+    out: list[str | None] = [None] * width
+    for label, pct in sorted(items, key=lambda it: -it[1]):
+        for i in range(min(width, int(round(max(0.0, pct) / 100 * width)))):
+            out[i] = label
+    return out
+
+
+def paint(items, width: int, style) -> str:
+    """style(color_name, text) -> coloured text; runs of one colour are painted together."""
+    text, run, prev = "", "", "start"
+    for label in cells(items, width) + ["end"]:
+        if label != prev and run:
+            text += style(COLORS.get(prev, "ITH_DIM"), run)
+            run = ""
+        if label != "end":
+            run += "█" if label else "░"
+        prev = label
+    return text
+
+
+def bar(now: float | None = None, tmux: bool = False) -> str:
+    items = layers(now)
+    if not items:
+        return ""
+    if not tmux:
+        return " ".join(f"{label} {pct:.0f}%" for label, pct in items)
+    theme = {k: os.environ.get(k, "colour244") for k in ("ITH_CYAN", "ITH_ACCENT", "ITH_PINK", "ITH_DIM", "ITH_RED")}
+    meter = paint(items, 8, lambda color, run: f"#[fg={theme[color]}]{run}")
+    legend = " ".join(f"#[fg={theme['ITH_RED'] if pct >= 90 else theme[COLORS[label]]}]{label} {pct:.0f}%" for label, pct in items)
+    return f"{meter} {legend}"
+
+
+def full(now: float | None = None) -> str:
+    now = now or time.time()
+    lim, use = limits(now), month_usage(now)
+    lines = ["Claude usage", ""]
+    if "five_hour" not in lim and "seven_day" not in lim:
+        lines.append("Plan limits: no reading yet. They appear after you use the real Claude (Claude tab with routing off,")
+        lines.append("or a hand-off shown on screen); Claude Code reports them to its status line.")
+    else:
+        color = sys.stdout.isatty()
+        style = (lambda c, run: f"\033[{ANSI.get(c, '0')}m{run}\033[0m") if color else (lambda c, run: run)
+        lines.append(f"{'All limits':14} {paint(layers(now), 40, style)}")
+        lines.append(f"{'':14} (the smaller ones are drawn on top of the larger ones)")
+        names = {"five_hour": ("5-hour limit", "5h"), "seven_day": ("Weekly limit", "wk")}
+        for key, (label, short) in names.items():
+            item = lim.get(key)
+            if not item:
+                lines.append(f"{label:14} no reading")
+                continue
+            note = "rolled over since the last reading" if item["rolled_over"] else f"resets in {until(item['resets_at'], now)}"
+            lines.append(f"{label:14} {style(COLORS[short], '██')} {item['used']:3.0f}%   {note}")
+        budget = os.environ.get("ITHACA_MONTHLY_BUDGET")
+        if budget:
+            mo = dict(layers(now)).get("mo")
+            if mo is not None:
+                lines.append(f"{'Monthly':14} {style(COLORS['mo'], '██')} {mo:3.0f}%   of your ${float(budget):.0f} budget, resets on the 1st")
+        lines.append(f"{'':14} (reading from {ago(lim.get('as_of'), now)})")
+    lines += ["", f"This month ({use['month']})"]
+    claude = use["claude"]
+    if claude:
+        for model, row in sorted(claude.items(), key=lambda kv: -kv[1]["output"]):
+            lines.append(f"  {model:22} {row['replies']:6} replies  {row['output'] / 1000:8.1f}k written  "
+                         f"{(row['input'] + row['cache_write']) / 1e6:6.1f}M read new  {row['cache_read'] / 1e6:7.1f}M from cache")
+    else:
+        lines.append("  No real-Claude replies logged in Ithaca this month.")
+    loc = use["local"]
+    lines.append(f"  Home models answered {loc['requests']} requests; {loc['handed_to_claude']} went to Claude "
+                 f"({loc['handoff_runs']} hand-off runs, ${loc['handoff_usd']:.2f} at API prices, covered by your plan).")
+    budget = os.environ.get("ITHACA_MONTHLY_BUDGET")
+    if budget:
+        try:
+            lines.append(f"  Monthly budget: hand-offs used {loc['handoff_usd'] / float(budget) * 100:.0f}% of ${float(budget):.0f}.")
+        except (ValueError, ZeroDivisionError):
+            pass
+    lines += ["", "Only what runs inside Ithaca is counted for the month; the limits cover your whole account."]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    what = sys.argv[1] if len(sys.argv) > 1 else "full"
+    if what == "bar":
+        print(bar(tmux="--tmux" in sys.argv))
+    elif what == "json":
+        print(json.dumps({"limits": limits(), "month": month_usage()}))
+    else:
+        print(full())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
