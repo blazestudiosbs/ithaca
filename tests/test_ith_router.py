@@ -116,6 +116,27 @@ class HandoffTool(unittest.TestCase):
         self.assertIn("--permission-mode", seen["cmd"])
         self.assertIn("fix it", seen["cmd"][2])
 
+    def test_model_picker_chooses_the_model(self):
+        cmds = []
+
+        def fake_run(cmd, env=None, input=None, **kw):
+            cmds.append(cmd)
+            if cmd[0] == "picker":
+                self.assertIn("refactor auth", input)
+                return type("P", (), {"returncode": 0, "stdout": "sonnet\n", "stderr": ""})()
+            return type("Done", (), {"returncode": 0, "stdout": json.dumps({"result": "ok"}), "stderr": ""})()
+
+        with patch.dict(handoff.os.environ, {"ITHACA_MODEL_PICKER": "picker --quiet", "HOME": "/h"}, clear=True), \
+             patch.object(handoff.subprocess, "run", side_effect=fake_run):
+            handoff.run_claude({"task": "refactor auth"})
+        self.assertEqual(cmds[-1][-2:], ["--model", "sonnet"])
+
+    def test_a_bad_picker_answer_keeps_the_default(self):
+        with patch.dict(handoff.os.environ, {"ITHACA_HANDOFF_MODEL": "opus; rm -rf /"}, clear=True):
+            self.assertIsNone(handoff.pick_model({}, {}))
+        with patch.dict(handoff.os.environ, {"ITHACA_HANDOFF_MODEL": "sonnet"}, clear=True):
+            self.assertEqual(handoff.pick_model({}, {}), "sonnet")
+
 
 if __name__ == "__main__":
     unittest.main()

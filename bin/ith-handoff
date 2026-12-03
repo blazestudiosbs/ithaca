@@ -9,6 +9,8 @@ Each run is noted in route.jsonl (time, why, how long, cost Claude reported; nev
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import os
 import shutil
 import subprocess
@@ -59,12 +61,39 @@ def prompt_for(args: dict) -> str:
     return "\n".join(parts)
 
 
+MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$")
+
+
+def pick_model(args: dict, env: dict) -> str | None:
+    """Which Claude model does the job. ITHACA_HANDOFF_MODEL fixes one (e.g. sonnet). Otherwise
+    ITHACA_MODEL_PICKER names a command (your model picker) that gets the job as JSON on stdin and prints a
+    model name or alias; anything else, a failure or no answer in 20 s leaves Claude Code's own default."""
+    fixed = os.environ.get("ITHACA_HANDOFF_MODEL", "").strip()
+    if fixed:
+        return fixed if MODEL_NAME.match(fixed) else None
+    picker = os.environ.get("ITHACA_MODEL_PICKER", "").strip()
+    if not picker:
+        return None
+    try:
+        done = subprocess.run(shlex.split(picker), input=json.dumps({k: args.get(k, "") for k in ("task", "why", "notes")}),
+                              env=env, capture_output=True, text=True, timeout=20)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    answer = (done.stdout or "").strip().splitlines()
+    choice = answer[0].strip() if answer and done.returncode == 0 else ""
+    return choice if MODEL_NAME.match(choice) else None
+
+
 def run_claude(args: dict) -> tuple[str, bool]:
     claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    model = pick_model(args, env)
+    cmd = [claude, "-p", prompt_for(args), "--permission-mode", "auto", "--output-format", "json"]
+    if model:
+        cmd += ["--model", model]
     started = time.time()
     try:
-        done = subprocess.run([claude, "-p", prompt_for(args), "--permission-mode", "auto", "--output-format", "json"],
+        done = subprocess.run(cmd,
                               env=env, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         log(why=args.get("why", ""), seconds=int(time.time() - started), ok=False, error="time limit")
@@ -81,7 +110,7 @@ def run_claude(args: dict) -> tuple[str, bool]:
         return f"Claude stopped without a result (exit {done.returncode}):\n{tail}", True
     failed = bool(out.get("is_error")) or done.returncode != 0
     log(why=args.get("why", ""), seconds=seconds, ok=not failed, turns=out.get("num_turns"),
-        cost_usd=out.get("total_cost_usd"))
+        cost_usd=out.get("total_cost_usd"), model=model or "default")
     result = str(out.get("result") or "").strip() or "(Claude returned no summary.)"
     return f"Claude worked on it for {seconds} s.\n\n{result}", failed
 
