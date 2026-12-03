@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Moving around the workspace.
-#   ith-go tab <claude|local|sidecar|agents|shell|ask> [client]  show a tab (opens the picker if an agent tab is empty)
+#   ith-go tab <claude|sidecar|agents|shell|ask> [client]        show a tab (opens the picker if an agent tab is empty)
 #   ith-go open <claude|local|sidecar> <project> [restore]    open a project in a tab, or jump to it if it's there
 #   ith-go cycle <1|-1>                                       next / previous project in the current tab
 #   ith-go click <range> [client]                             a click on the top bar
@@ -37,6 +37,7 @@ make_fixed() { # group -> window id
 case "${1:-}" in
   tab)
     group="${2:-shell}"; client="${3:-}"
+    [ "$group" = local ] && group=claude   # Local AI is part of the Claude tab now (local-first routing)
     case "$group" in
       claude|local)
         last="$(tmux show -qv -t "=$ITH_SESSION" "@ith_last_$group")"
@@ -56,6 +57,7 @@ case "${1:-}" in
 
   open)
     group="${2:-claude}"; proj="${3:-}"; restore="${4:-}"
+    [ "$group" = local ] && group=claude   # projects saved in the old Local AI tab reopen in Claude
     [ -n "$proj" ] && [ -d "$ITH_PROJECTS/$proj" ] || { tmux display-message "No project called '$proj'"; exit 1; }
     echo "$proj" > "$ITH_STATE/last_project"
     if [ "$group" = sidecar ]; then

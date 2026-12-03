@@ -16,10 +16,46 @@ resume() {
   if [ "$code" -ne 0 ] && [ $(( $(date +%s) - t0 )) -lt 10 ]; then run "$@"; return; fi
   [ -n "$proj" ] && /opt/ithaca/bin/ith-go forget "$group" "$proj"    # you quit it
 }
+# Local-first: Claude Code's screen talks to ith-router, which answers with the home models and hands a job
+# to the real Claude (ith-handoff, your own login) only when they can't do it. Off with ITHACA_ROUTER=off,
+# and skipped when the home models aren't answering as the tab opens (then it's plain Claude, as before).
+local_first() {
+  [ "${ITHACA_ROUTER:-on}" != off ] && [ -n "${ITHACA_OLLAMA_URL:-}" ] && curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"
+}
+routed_claude() {
+  local port="${ITHACA_ROUTER_PORT:-8765}" cfg="$HOME/.claude-local" log="$ITH_STATE/route.jsonl"
+  if ! curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/health"; then
+    ( flock -n 9 || exit 0
+      setsid nohup /opt/ithaca/bin/ith-router --port "$port" --log "$log" >"$ITH_STATE/router.out" 2>&1 < /dev/null &
+      for _ in $(seq 1 20); do curl -s -m 1 -o /dev/null "http://127.0.0.1:$port/health" && break; sleep 0.25; done
+    ) 9>"$ITH_STATE/router.lock"
+  fi
+  # Its own settings folder (so this never touches your Claude login), sharing your hooks, commands and skills.
+  mkdir -p "$cfg"
+  for item in settings.json commands skills agents CLAUDE.md; do
+    [ -e "$HOME/.claude/$item" ] && [ ! -e "$cfg/$item" ] && ln -s "$HOME/.claude/$item" "$cfg/$item"
+  done
+  [ -s "$cfg/.claude.json" ] || echo '{"hasCompletedOnboarding": true}' > "$cfg/.claude.json"
+  # Folders you already trust in Claude are trusted here too (only that flag is copied).
+  if [ -s "$HOME/.claude.json" ] && command -v jq >/dev/null; then
+    local tmp; tmp="$(mktemp)"
+    jq -s '.[0] * {projects: ((.[0].projects // {}) * ((.[1].projects // {})
+             | with_entries(select(.value.hasTrustDialogAccepted == true)) | map_values({hasTrustDialogAccepted: true})))}' \
+      "$cfg/.claude.json" "$HOME/.claude.json" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && mv "$tmp" "$cfg/.claude.json" || rm -f "$tmp"
+  fi
+  local mcp="$ITH_STATE/handoff-mcp.json"
+  printf '{"mcpServers":{"handoff":{"command":"/opt/ithaca/bin/ith-handoff","env":{"ITHACA_ROUTE_LOG":"%s"}}}}\n' "$log" > "$mcp"
+  CLAUDE_CONFIG_DIR="$cfg" ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_API_KEY= \
+  ANTHROPIC_MODEL=local-main ANTHROPIC_SMALL_FAST_MODEL=local-small ANTHROPIC_DEFAULT_HAIKU_MODEL=local-small \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 MCP_TOOL_TIMEOUT=1900000 ENABLE_TOOL_SEARCH=false \
+    claude --strict-mcp-config --mcp-config "$mcp" --append-system-prompt "$(cat /opt/ithaca/config/claude/local-first.md)" \
+      --allowedTools mcp__handoff__hand_to_claude --disallowedTools "WebSearch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit" "$@"
+}
 case "$group" in
   claude)
     command -v claude >/dev/null || { echo "Claude Code isn't installed yet. Restart the workspace or run: curl -fsSL https://claude.ai/install.sh | bash"; read -r; exit 1; }
-    if [ "$restore" = restore ]; then resume claude; else run claude; fi ;;
+    if local_first; then agent=routed_claude; else agent=claude; fi
+    if [ "$restore" = restore ]; then resume "$agent"; else run "$agent"; fi ;;
   local)
     if [ -n "${ITHACA_OLLAMA_URL:-}" ]; then
       until curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; do

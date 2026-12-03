@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""The `hand_to_claude` tool (an MCP server over stdio) for the Claude tab's local-first mode.
+
+When the home model is stuck, or the router decides a request needs it, this runs the real Claude Code once,
+the ordinary way: `claude -p` with your own login and plan (no API key, no proxy), in the same folder, with
+auto permission mode. Whatever it changed is on disk when it returns; the home model then carries on.
+Each run is noted in route.jsonl (time, why, how long, cost Claude reported; never prompt text).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+LOG_PATH = os.environ.get("ITHACA_ROUTE_LOG", "")
+TIMEOUT = int(os.environ.get("ITHACA_HANDOFF_TIMEOUT", "1800"))
+TOOL = {
+    "name": "hand_to_claude",
+    "description": (
+        "Hand the current job to Claude, a much stronger coding model, which works in this same folder and "
+        "returns a summary of what it did. Use it when the job is beyond you: you've tried and keep failing, it "
+        "needs careful reasoning across many files, or the person asks for Claude. Say exactly what needs doing "
+        "and what you already tried. Afterwards, read its summary, check the result, and tell the person."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "task": {"type": "string", "description": "What needs doing, in full: the person's request and anything agreed since."},
+            "why": {"type": "string", "description": "Why you're handing it over."},
+            "notes": {"type": "string", "description": "What you tried, errors seen, files involved."},
+        },
+        "required": ["task"],
+    },
+}
+# Never let the local router's settings leak into the real Claude: it must use the person's own login.
+STRIP_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+             "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+             "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SUBAGENT_MODEL")
+
+
+def log(**entry) -> None:
+    if LOG_PATH:
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "route": "claude-run", **entry}) + "\n")
+
+
+def prompt_for(args: dict) -> str:
+    parts = ["You're taking over a coding job from a smaller local model that couldn't finish it.",
+             "", "The job:", args.get("task", "").strip() or "Continue the current task."]
+    if args.get("why"):
+        parts += ["", f"Why it was handed over: {args['why']}"]
+    if args.get("notes"):
+        parts += ["", "Notes from the local model:", args["notes"].strip()]
+    parts += ["", "Work in this folder. Finish the job, run the project's checks if it has them, and don't commit "
+              "or push. End with a short summary: what you changed (files), what you checked, and anything left."]
+    return "\n".join(parts)
+
+
+def run_claude(args: dict) -> tuple[str, bool]:
+    claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    started = time.time()
+    try:
+        done = subprocess.run([claude, "-p", prompt_for(args), "--permission-mode", "auto", "--output-format", "json"],
+                              env=env, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        log(why=args.get("why", ""), seconds=int(time.time() - started), ok=False, error="time limit")
+        return f"Claude didn't finish within {TIMEOUT // 60} minutes. Check the folder for partial changes.", True
+    except OSError as exc:
+        log(why=args.get("why", ""), ok=False, error=str(exc)[:200])
+        return f"Couldn't start Claude: {exc}", True
+    seconds = int(time.time() - started)
+    try:
+        out = json.loads(done.stdout)
+    except ValueError:
+        tail = (done.stdout or done.stderr or "").strip()[-1500:]
+        log(why=args.get("why", ""), seconds=seconds, ok=False, error=tail[:200])
+        return f"Claude stopped without a result (exit {done.returncode}):\n{tail}", True
+    failed = bool(out.get("is_error")) or done.returncode != 0
+    log(why=args.get("why", ""), seconds=seconds, ok=not failed, turns=out.get("num_turns"),
+        cost_usd=out.get("total_cost_usd"))
+    result = str(out.get("result") or "").strip() or "(Claude returned no summary.)"
+    return f"Claude worked on it for {seconds} s.\n\n{result}", failed
+
+
+def reply(msg_id, result=None, error=None) -> None:
+    message = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        message["error"] = error
+    else:
+        message["result"] = result
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, msg_id = msg.get("method"), msg.get("id")
+        if msg_id is None:            # notifications need no answer
+            continue
+        if method == "initialize":
+            reply(msg_id, {"protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                           "capabilities": {"tools": {}}, "serverInfo": {"name": "handoff", "version": "1"}})
+        elif method == "tools/list":
+            reply(msg_id, {"tools": [TOOL]})
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            if params.get("name") != "hand_to_claude":
+                reply(msg_id, error={"code": -32602, "message": "unknown tool"})
+                continue
+            text, failed = run_claude(params.get("arguments") or {})
+            reply(msg_id, {"content": [{"type": "text", "text": text}], "isError": failed})
+        elif method == "ping":
+            reply(msg_id, {})
+        else:
+            reply(msg_id, error={"code": -32601, "message": f"no method {method}"})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

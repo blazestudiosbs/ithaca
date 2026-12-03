@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Local-first model router for the Claude tab.
+
+Claude Code's own screen (prompts, tools, permissions, everything) runs against this instead of Anthropic.
+Every request it makes is decided here:
+
+  * background requests (titles, summaries: Claude Code's "small fast model") -> the small home model
+  * everything else -> the main home model on the GPU
+  * when the home model is stuck or can't do it, the request is answered with a call to the
+    `hand_to_claude` tool (bin/ith-handoff), which runs the real Claude Code once, on your plan, in the
+    same folder. Claude is used only then:
+      - the last few tool calls all failed (STUCK_ERRORS in a row)
+      - the conversation no longer fits the home model, even after trimming old tool output
+      - the home models aren't answering (the laptop is asleep)
+      - you asked for it: start your message with "!claude"
+    The home model can also call hand_to_claude itself when a job is beyond it.
+
+Old tool output is trimmed (oldest first) so a long session keeps fitting the home model's context.
+Every decision is appended to route.jsonl (time, model, reason, size; never prompt text).
+
+  ith-router [--port 8765] [--log FILE]       listens on 127.0.0.1 only
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+OLLAMA = os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")
+MAIN = os.environ.get("ITHACA_MAIN_MODEL", "qwen3.5:9b")
+SMALL = os.environ.get("ITHACA_SMALL_MODEL", "qwen2.5-coder:3b")
+CONTEXT = int(os.environ.get("ITHACA_LOCAL_CONTEXT", "24576"))       # the main model's num_ctx
+MAX_OUTPUT = int(os.environ.get("ITHACA_LOCAL_MAX_OUTPUT", "4096"))
+STUCK_ERRORS = int(os.environ.get("ITHACA_STUCK_ERRORS", "3"))
+HANDOFF_TOOL = "mcp__handoff__hand_to_claude"
+TRIMMED = "[older output removed so the conversation fits the local model]"
+CHARS_PER_TOKEN = 4.0   # measured: a 50,929-character request was 12,003 tokens to the home model
+
+_log_lock = threading.Lock()
+LOG_PATH = ""
+
+
+def log(**entry) -> None:
+    if not LOG_PATH:
+        return
+    entry = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), **entry}
+    with _log_lock, open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+# --------------------------------------------------------------------------- reading a conversation
+def estimate_tokens(body: dict) -> int:
+    size = len(json.dumps(body.get("system", ""))) + len(json.dumps(body.get("messages", []))) + len(json.dumps(body.get("tools", [])))
+    return int(size / CHARS_PER_TOKEN)
+
+
+def blocks(message: dict) -> list:
+    content = message.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return content if isinstance(content, list) else []
+
+
+def strip_reminders(text: str) -> str:
+    return re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
+
+
+def last_request(messages: list) -> str:
+    """What the person last typed: the newest user text that isn't a tool result or a reminder."""
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        texts = [strip_reminders(b.get("text", "")) for b in blocks(message) if b.get("type") == "text"]
+        texts = [t for t in texts if t]
+        if texts:
+            return "\n".join(texts)
+    return ""
+
+
+def tool_names(messages: list) -> dict:
+    """tool_use id -> tool name, for reading tool results."""
+    names = {}
+    for message in messages:
+        if message.get("role") == "assistant":
+            for b in blocks(message):
+                if b.get("type") == "tool_use":
+                    names[b.get("id")] = b.get("name", "")
+    return names
+
+
+def result_text(block: dict) -> str:
+    content = block.get("content")
+    if isinstance(content, list):
+        return " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+    return str(content or "")
+
+
+def error_streak(messages: list) -> tuple[int, list[str]]:
+    """How many tool results in a row, newest first, were errors, and the latest error texts.
+    A hand_to_claude result ends the streak, so Claude isn't called twice for the same failures."""
+    names = tool_names(messages)
+    streak, errors = 0, []
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        results = [b for b in blocks(message) if b.get("type") == "tool_result"]
+        if not results:
+            if last_request([message]):
+                break      # the person spoke: a new request starts here
+            continue
+        for b in reversed(results):
+            if names.get(b.get("tool_use_id")) == HANDOFF_TOOL:
+                return streak, errors
+            if not b.get("is_error"):
+                return streak, errors
+            streak += 1
+            errors.append(result_text(b)[-600:])
+    return streak, errors
+
+
+def trim(body: dict, budget: int) -> int:
+    """Cut long and old tool output until the request fits `budget` tokens. Returns how many were cut.
+    The newest two user messages are left whole so the model sees what just happened."""
+    messages = body.get("messages", [])
+    cut = 0
+    for message in messages:
+        for b in blocks(message):
+            if b.get("type") == "tool_result":
+                text = result_text(b)
+                if len(text) > 12000:
+                    b["content"] = text[:4000] + "\n[... middle removed to fit the local model ...]\n" + text[-6000:]
+                    cut += 1
+    user_indexes = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    protected = set(range(user_indexes[-2], len(messages))) if len(user_indexes) >= 2 else set(range(len(messages)))
+    for i, message in enumerate(messages):
+        if estimate_tokens(body) <= budget:
+            break
+        if i in protected:
+            continue
+        for b in blocks(message):
+            if b.get("type") == "tool_result" and result_text(b) != TRIMMED:
+                b["content"] = TRIMMED
+                cut += 1
+            elif b.get("type") == "tool_use" and isinstance(b.get("input"), dict):
+                # old file contents the model wrote (Write/Edit inputs) are on disk; keep only the shape
+                for key, value in list(b["input"].items()):
+                    if isinstance(value, str) and len(value) > 1500:
+                        b["input"][key] = value[:300] + "\n" + TRIMMED
+                        cut += 1
+    return cut
+
+
+def turns(messages: list) -> list:
+    """The conversation itself: Claude Code also sends "system" messages (its environment notes) at the end."""
+    return [m for m in messages if m.get("role") in ("user", "assistant")]
+
+
+def handoff_just_returned(messages: list) -> str | None:
+    """The text of a hand_to_claude result if that's what the newest message carries, else None."""
+    messages = turns(messages)
+    if not messages or messages[-1].get("role") != "user":
+        return None
+    names = tool_names(messages)
+    for b in blocks(messages[-1]):
+        if b.get("type") == "tool_result" and names.get(b.get("tool_use_id")) == HANDOFF_TOOL:
+            return result_text(b)
+    return None
+
+
+def ollama_up() -> bool:
+    if not OLLAMA:
+        return False
+    try:
+        conn = connect(5)
+        conn.request("GET", "/api/tags")
+        ok = conn.getresponse().status == 200
+        conn.close()
+        return ok
+    except OSError:
+        return False
+
+
+def connect(timeout: float) -> http.client.HTTPConnection:
+    url = urllib.parse.urlparse(OLLAMA)
+    cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    return cls(url.hostname, url.port or (443 if url.scheme == "https" else 80), timeout=timeout)
+
+
+# --------------------------------------------------------------------------- deciding
+def decide(body: dict) -> dict:
+    """Returns {"route": "small"|"main"|"claude"|"text", "reason": ...}. May trim `body` in place."""
+    decision = _decide(body)
+    if decision["route"] == "claude":
+        returned = handoff_just_returned(body.get("messages", []))
+        if returned is not None:   # Claude has just worked on it: never hand straight back; end the turn instead
+            note = ("The home models still aren't answering, so here is Claude's own summary."
+                    if "answering" in decision["reason"] else
+                    "This conversation is now too long for the home model: type /compact (or /clear) to carry on locally.")
+            return {"route": "text", "reason": decision["reason"] + "; Claude just finished", "text": f"{returned}\n\n{note}"}
+    return decision
+
+
+def _decide(body: dict) -> dict:
+    requested = str(body.get("model", ""))
+    messages = body.get("messages", [])
+    if "small" in requested or "haiku" in requested:
+        return {"route": "small", "reason": "background request"}
+    if not ollama_up():
+        return {"route": "claude", "reason": "the home models aren't answering (laptop asleep?)"}
+    asked = last_request(messages)
+    if asked.lstrip().lower().startswith("!claude"):
+        convo = turns(messages)
+        newest_is_person = convo and convo[-1].get("role") == "user" and not any(
+            b.get("type") == "tool_result" for b in blocks(convo[-1]))
+        if newest_is_person:
+            return {"route": "claude", "reason": "you asked for Claude"}
+    streak, errors = error_streak(messages)
+    if streak >= STUCK_ERRORS:
+        return {"route": "claude", "reason": f"the last {streak} tool calls failed", "errors": errors[:3]}
+    budget = CONTEXT - min(int(body.get("max_tokens") or MAX_OUTPUT), MAX_OUTPUT) - 1500
+    cut = trim(body, budget) if estimate_tokens(body) > budget else 0
+    if estimate_tokens(body) > budget:
+        return {"route": "claude", "reason": "the conversation no longer fits the local model"}
+    return {"route": "main", "reason": "local first", "trimmed": cut}
+
+
+def handoff_input(body: dict, decision: dict) -> dict:
+    notes = ""
+    if decision.get("errors"):
+        notes = "Latest errors:\n" + "\n---\n".join(decision["errors"])
+    task = last_request(body.get("messages", [])) or "Continue the current task."
+    task = re.sub(r"^\s*!claude\s*", "", task, flags=re.I) or "Continue the current task."
+    return {"task": task[:8000], "why": decision["reason"], "notes": notes[:4000]}
+
+
+# --------------------------------------------------------------------------- answering
+def sse(event: str, data: dict) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args) -> None:   # quiet: decisions go to route.jsonl
+        pass
+
+    def _json(self, status: int, data: dict) -> None:
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if self.path.split("?")[0] in ("/", "/health"):
+            return self._json(200, {"ok": True, "main": MAIN, "small": SMALL, "home_models": ollama_up()})
+        self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "not here"}})
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        path = self.path.split("?")[0]
+        length = int(self.headers.get("content-length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "bad JSON"}})
+        if path == "/v1/messages/count_tokens":
+            return self._json(200, {"input_tokens": estimate_tokens(body)})
+        if path != "/v1/messages":
+            return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "not here"}})
+        size = estimate_tokens(body)
+        if os.environ.get("ITHACA_ROUTER_DUMP"):
+            with open(os.environ["ITHACA_ROUTER_DUMP"], "a", encoding="utf-8") as fh:   # debugging only
+                fh.write(json.dumps(body) + "\n")
+        decision = decide(body)
+        tools = {t.get("name") for t in body.get("tools") or []}
+        if decision["route"] == "claude" and HANDOFF_TOOL not in tools:
+            decision = {"route": "main" if decision["reason"] != "the home models aren't answering (laptop asleep?)" else "none",
+                        "reason": decision["reason"] + " (but hand_to_claude isn't available here)"}
+        log(route=decision["route"], reason=decision["reason"], tokens=size, trimmed=decision.get("trimmed", 0))
+        if decision["route"] == "claude":
+            return self.answer_with_handoff(body, decision)
+        if decision["route"] == "text":
+            return self.answer_with_text(body, decision["text"])
+        if decision["route"] == "none":
+            return self._json(529, {"type": "error", "error": {"type": "overloaded_error",
+                                    "message": "Your home models aren't answering and Claude can't be reached from here."}})
+        self.forward(body, SMALL if decision["route"] == "small" else MAIN)
+
+    def forward(self, body: dict, model: str) -> None:
+        requested = body.get("model", model)
+        body["model"] = model
+        body["max_tokens"] = min(int(body.get("max_tokens") or MAX_OUTPUT), MAX_OUTPUT)
+        body.pop("thinking", None)          # the home models answer directly
+        body.pop("context_management", None)
+        raw = json.dumps(body).encode()
+        try:
+            conn = connect(900)
+            conn.request("POST", "/v1/messages", raw, {"content-type": "application/json", "x-api-key": "ollama",
+                                                       "anthropic-version": "2023-06-01"})
+            upstream = conn.getresponse()
+        except OSError as exc:
+            log(route="error", reason=f"home model unreachable: {exc}")
+            return self._json(529, {"type": "error", "error": {"type": "overloaded_error",
+                                    "message": f"The home model didn't answer ({exc}). Try again, or start with !claude."}})
+        self.send_response(upstream.status)
+        for key in ("content-type",):
+            if upstream.getheader(key):
+                self.send_header(key, upstream.getheader(key))
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        try:
+            while True:
+                chunk = upstream.read1(65536) if hasattr(upstream, "read1") else upstream.read(65536)
+                if not chunk:
+                    break
+                # show Claude Code the model name it asked for, so its own bookkeeping stays happy
+                chunk = chunk.replace(f'"model":"{model}"'.encode(), f'"model":"{requested}"'.encode())
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            conn.close()
+
+    def answer_with_text(self, body: dict, text: str) -> None:
+        self.answer(body, text, None)
+
+    def answer_with_handoff(self, body: dict, decision: dict) -> None:
+        self.answer(body, f"Handing this to Claude: {decision['reason']}.", handoff_input(body, decision))
+
+    def answer(self, body: dict, text: str, args: dict | None) -> None:
+        """A reply made here instead of by a model: some text, and a hand_to_claude call when `args` is given."""
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        tool_id = "toolu_" + uuid.uuid4().hex[:24]
+        model = body.get("model", MAIN)
+        stop = "tool_use" if args is not None else "end_turn"
+        usage = {"input_tokens": estimate_tokens(body), "output_tokens": 1}
+        if not body.get("stream"):
+            content = [{"type": "text", "text": text}]
+            if args is not None:
+                content.append({"type": "tool_use", "id": tool_id, "name": HANDOFF_TOOL, "input": args})
+            return self._json(200, {"id": msg_id, "type": "message", "role": "assistant", "model": model,
+                                    "content": content, "stop_reason": stop, "stop_sequence": None, "usage": usage})
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("connection", "close")
+        self.end_headers()
+        out = [
+            sse("message_start", {"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant",
+                "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}}),
+            sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ]
+        if args is not None:
+            out += [
+                sse("content_block_start", {"type": "content_block_start", "index": 1,
+                    "content_block": {"type": "tool_use", "id": tool_id, "name": HANDOFF_TOOL, "input": {}}}),
+                sse("content_block_delta", {"type": "content_block_delta", "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(args)}}),
+                sse("content_block_stop", {"type": "content_block_stop", "index": 1}),
+            ]
+        out += [
+            sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                                  "usage": {"output_tokens": 1}}),
+            sse("message_stop", {"type": "message_stop"}),
+        ]
+        try:
+            self.wfile.write(b"".join(out))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+
+
+def main() -> int:
+    global LOG_PATH
+    parser = argparse.ArgumentParser(description="Local-first model router for Claude Code")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("ITHACA_ROUTER_PORT", "8765")))
+    parser.add_argument("--log", default="")
+    args = parser.parse_args()
+    LOG_PATH = args.log
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server.daemon_threads = True
+    print(f"ith-router on 127.0.0.1:{args.port} (main {MAIN}, small {SMALL}, home models {OLLAMA or 'not set'})", flush=True)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

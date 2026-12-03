@@ -1,0 +1,121 @@
+"""How the Claude tab's router decides between the home models and the real Claude."""
+import importlib.machinery
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BIN = Path(__file__).resolve().parents[1] / "bin"
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(BIN / name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+router = load("ith-router")
+handoff = load("ith-handoff")
+H = router.HANDOFF_TOOL
+
+
+def use(i, name="Bash"):
+    return {"role": "assistant", "content": [{"type": "tool_use", "id": f"t{i}", "name": name, "input": {}}]}
+
+
+def result(i, error=False, text="ok"):
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "is_error": error, "content": text}]}
+
+
+def ask(text):
+    return {"role": "user", "content": [{"type": "text", "text": "<system-reminder>ignore me</system-reminder>"},
+                                        {"type": "text", "text": text}]}
+
+
+def body(messages, model="local-main", tools=(H, "Bash")):
+    return {"model": model, "max_tokens": 32000, "messages": messages, "tools": [{"name": t} for t in tools]}
+
+
+class Decisions(unittest.TestCase):
+    def setUp(self):
+        self.up = patch.object(router, "ollama_up", return_value=True)
+        self.up.start()
+
+    def tearDown(self):
+        patch.stopall()
+
+    def test_ordinary_work_stays_local(self):
+        self.assertEqual(router.decide(body([ask("add a test"), use(1), result(1)]))["route"], "main")
+
+    def test_background_requests_go_to_the_small_model(self):
+        self.assertEqual(router.decide(body([ask("title this")], model="local-small"))["route"], "small")
+
+    def test_three_failures_in_a_row_go_to_claude_with_the_errors(self):
+        msgs = [ask("fix the build"), use(1), result(1, True, "E1"), use(2), result(2, True, "E2"), use(3), result(3, True, "E3")]
+        decision = router.decide(body(msgs))
+        self.assertEqual(decision["route"], "claude")
+        args = router.handoff_input(body(msgs), decision)
+        self.assertEqual(args["task"], "fix the build")
+        self.assertIn("E3", args["notes"])
+
+    def test_a_success_or_a_new_request_resets_the_count(self):
+        msgs = [ask("x"), use(1), result(1, True), use(2), result(2, True), use(3), result(3), use(4), result(4, True)]
+        self.assertEqual(router.decide(body(msgs))["route"], "main")
+        msgs = [ask("x"), use(1), result(1, True), use(2), result(2, True), ask("try another way"), use(3), result(3, True)]
+        self.assertEqual(router.decide(body(msgs))["route"], "main")
+
+    def test_failures_before_claude_worked_on_it_dont_count_again(self):
+        msgs = [ask("x"), use(1), result(1, True), use(2), result(2, True), use(3), result(3, True),
+                use(4, H), result(4, False, "Claude fixed it"), use(5), result(5, True)]
+        self.assertEqual(router.decide(body(msgs))["route"], "main")
+
+    def test_asking_for_claude(self):
+        self.assertEqual(router.decide(body([ask("!claude refactor the auth module")]))["route"], "claude")
+        env_note = {"role": "system", "content": [{"type": "text", "text": "# Environment ..."}]}   # newer Claude Code adds this
+        self.assertEqual(router.decide(body([ask("!claude refactor"), env_note]))["route"], "claude")
+        args = router.handoff_input(body([ask("!claude refactor the auth module")]), {"reason": "you asked for Claude"})
+        self.assertEqual(args["task"], "refactor the auth module")
+
+    def test_laptop_asleep_goes_to_claude_but_never_straight_back(self):
+        patch.object(router, "ollama_up", return_value=False).start()
+        self.assertEqual(router.decide(body([ask("add a test")]))["route"], "claude")
+        after = router.decide(body([ask("add a test"), use(1, H), result(1, False, "Added tests/test_x.py"),
+                                    {"role": "system", "content": "# Environment"}]))
+        self.assertEqual(after["route"], "text")
+        self.assertIn("Added tests/test_x.py", after["text"])
+
+    def test_old_tool_output_is_trimmed_to_fit_and_only_then_claude(self):
+        big = "x" * 30000
+        msgs = [ask("x")] + sum(([use(i), result(i, text=big)] for i in range(1, 8)), []) + [ask("next")]
+        b = body(msgs)
+        decision = router.decide(b)
+        self.assertEqual(decision["route"], "main")
+        self.assertGreater(decision["trimmed"], 0)
+        self.assertLess(router.estimate_tokens(b), router.CONTEXT)
+        huge = body([ask("y" * 400000)])
+        self.assertEqual(router.decide(huge)["route"], "claude")
+
+
+class HandoffTool(unittest.TestCase):
+    def test_real_claude_never_inherits_the_router_settings(self):
+        seen = {}
+
+        def fake_run(cmd, env, **kw):
+            seen.update(env=env, cmd=cmd)
+            return type("Done", (), {"returncode": 0, "stdout": json.dumps({"result": "Done: edited a.py", "num_turns": 3}), "stderr": ""})()
+
+        env = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8765", "ANTHROPIC_AUTH_TOKEN": "local", "CLAUDE_CONFIG_DIR": "/x", "HOME": "/home/b"}
+        with patch.dict(handoff.os.environ, env, clear=True), patch.object(handoff.subprocess, "run", side_effect=fake_run):
+            text, failed = handoff.run_claude({"task": "fix it", "why": "stuck"})
+        self.assertFalse(failed)
+        self.assertIn("Done: edited a.py", text)
+        self.assertEqual(set(seen["env"]), {"HOME"})
+        self.assertIn("--permission-mode", seen["cmd"])
+        self.assertIn("fix it", seen["cmd"][2])
+
+
+if __name__ == "__main__":
+    unittest.main()
