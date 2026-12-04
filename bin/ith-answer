@@ -13,6 +13,10 @@ Voice commands (the owner said "Vera, ...", heard it read back and said yes):
   {"action": "status", "project": "x"}                 what that project's Claude is doing
   {"action": "open", "project": "x"}                   open Claude in that project
   {"action": "board"}                                  every open Claude window: project, state and any question
+Coding tasks (Command Center's Coding tab), each in its own copy of the project (branch ithaca/task-<id>):
+  {"action": "task_start", "project": "x", "task": "<id>", "text": "...", "machine": {...}}
+  {"action": "task_merge", "project": "x", "task": "<id>"}    merge its work into the project, then close it
+  {"action": "task_close", "project": "x", "task": "<id>", "discard": false}   close (unmerged work is kept)
 These reach only Claude windows and project folders: no shell, no raw keys, no permission changes.
 Nothing happens unless the pane is a Claude window of Ithaca and still shows exactly what you were asked about
 (the fingerprint): an answer can never land on a different question. Options that change Claude's standing
@@ -62,25 +66,193 @@ def claude_pane(project: str):
     return None
 
 
+def _stamp(key: str, ext: str) -> int:
+    try:
+        with open(os.path.join(ith_prompt.STATE_DIR, f"claude__{key.replace('/', '_').replace(':', '_')}.{ext}")) as fh:
+            return int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
 def board() -> list[dict]:
-    """One row per open Claude window: what it's doing and, when it's asking something, the question."""
-    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{pane_id}|#{@ith_group}|#{@ith_proj}"],
+    """One row per open Claude window, task windows included: state, any question, when its last turn began."""
+    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F",
+                          "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_task}|#{@ith_key}"],
                          capture_output=True, text=True, timeout=5)
     rows = []
     for line in out.stdout.splitlines():
-        pane, _, rest = line.partition("|")
-        group, _, proj = rest.partition("|")
-        if group != "claude" or not proj:
+        pane, group, proj, task, key = (line.split("|") + ["", "", "", ""])[:5]
+        if group not in ("claude", "task") or not proj:
             continue
+        key = key or proj
         dialog = ith_prompt.parse(ith_prompt.capture(pane))
-        try:   # when its current turn began (Claude's prompt hook writes it)
-            with open(os.path.join(ith_prompt.STATE_DIR, f"claude__{proj.replace('/', '_').replace(':', '_')}.turn")) as fh:
-                turn = int(fh.read().strip() or 0)
-        except (OSError, ValueError):
-            turn = 0
-        rows.append({"project": proj, "state": "asking" if dialog else ith_prompt.agent_state(proj),
-                     "question": (dialog or {}).get("question", "")[:300], "turn": turn})
+        screen = "" if dialog else ith_prompt.capture(pane)
+        state = "asking" if dialog or TRUST_ASK in screen else ith_prompt.agent_state(key)
+        if state == "waiting" and at_input(screen):
+            state = "idle"   # Claude's one-minute idle notice, not something to answer
+        rows.append({"project": proj, "task": task if group == "task" else "", "state": state,
+                     "question": (dialog or {}).get("question", "")[:300] or ("Asking whether to trust this folder." if TRUST_ASK in screen else ""),
+                     "turn": _stamp(key, "turn"), "started": _stamp(key, "started")})
     return rows
+
+
+def at_input(screen: str) -> bool:
+    """Claude is at its own input box (the prompt line between two rules), not showing a question."""
+    lines = [ith_prompt.clean(l) for l in screen.splitlines()]
+    lines = [l for l in lines if l.strip()]
+    tail = lines[-6:]
+    for i, line in enumerate(tail):
+        if line.startswith("❯") and not re.match(r"^❯\s*\d+\.", line) and i > 0 and ith_prompt.RULE.match(tail[i - 1]):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- coding tasks (Command Center)
+TASK_ID = re.compile(r"^[a-f0-9]{6,16}$")
+MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?/?$")
+
+
+def task_window(task: str):
+    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{window_id}|#{pane_id}|#{@ith_task}"],
+                         capture_output=True, text=True, timeout=5)
+    for line in out.stdout.splitlines():
+        win, pane, tid = (line.split("|") + ["", ""])[:3]
+        if tid == task:
+            return win, pane
+    return None, None
+
+
+def lib(*args: str) -> str:
+    """Runs one ith-lib helper and returns its output."""
+    script = '. /opt/ithaca/bin/ith-lib; "$@"'
+    return subprocess.run(["bash", "-c", script, "lib", *args], capture_output=True, text=True, timeout=60).stdout.strip()
+
+
+def project_trusted(path: str) -> bool:
+    """You said yes to Claude's trust question for this folder, in plain or local-first Claude."""
+    for config in ("~/.claude.json", "~/.claude-local/.claude.json"):
+        try:
+            with open(os.path.expanduser(config), encoding="utf-8") as fh:
+                if json.load(fh).get("projects", {}).get(path, {}).get("hasTrustDialogAccepted"):
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def git(path: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=60)
+
+
+def task_start(request: dict, project: str) -> int:
+    """A task in its own copy of the project (branch ithaca/task-<id>), on the machine Command Center picked."""
+    task = str(request.get("task", ""))
+    text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
+    if not TASK_ID.match(task) or not text:
+        return done(False, "That task can't be started.")
+    if task_window(task)[0]:
+        return done(True, "It's already running.")
+    main = os.path.join(PROJECTS, project)
+    if not project_trusted(main):
+        return done(False, f"Open {project} in Claude once and trust it there; then tasks can run in it.")
+    folder = lib("ith_worktree", project, f"task-{task}")
+    if not folder or folder == main:
+        return done(False, f"{project} needs at least one commit before tasks can get their own copy.")
+    env = ["-e", f"ITHACA_TASK={task}"]
+    machine = request.get("machine") or {}
+    if machine.get("kind") == "claude":
+        env += ["-e", "ITHACA_ROUTER=off"]
+        model = str(machine.get("model") or "")
+        if not model:   # our model picker chooses from the task itself and your limits
+            picked = subprocess.run(["/opt/ithaca/bin/ith-model-pick"], input=json.dumps({"task": text}),
+                                    capture_output=True, text=True, timeout=20).stdout.split("\n")[0].strip()
+            model = picked
+        if MODEL_NAME.match(model):
+            env += ["-e", f"ITHACA_TASK_MODEL={model}"]
+    elif machine.get("kind") == "ollama":
+        url, port = str(machine.get("url") or ""), int(machine.get("port") or 0)
+        if not URL.match(url) or not 1024 < port < 65536:
+            return done(False, "That machine's address isn't valid.")
+        env += ["-e", f"ITHACA_OLLAMA_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}"]
+        for name in ("main_model", "small_model"):
+            if MODEL_NAME.match(str(machine.get(name) or "")):
+                env += ["-e", f"ITHACA_{name.upper()}={machine[name]}"]
+        if str(machine.get("context") or "").isdigit():
+            env += ["-e", f"ITHACA_LOCAL_CONTEXT={machine['context']}"]
+    win = subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
+                          "-c", folder, *env, "/opt/ithaca/bin/ith-run task"], capture_output=True, text=True, timeout=10).stdout.strip()
+    if not win:
+        return done(False, "Ithaca couldn't open a window for it.")
+    for opt, val in (("@ith_group", "task"), ("@ith_proj", project), ("@ith_task", task),
+                     ("@ith_key", f"{project}~task-{task}"), ("@ith_dir", folder)):
+        subprocess.run(["tmux", "set", "-w", "-t", win, opt, val], timeout=5)
+    pane = task_window(task)[1]
+    for _ in range(60):
+        screen = ith_prompt.capture(pane, 40)
+        if TRUST_ASK in screen:      # its own copy of a project you already trust: say yes
+            trust_new_folder(pane)
+        elif ">" in screen:
+            break
+        time.sleep(0.5)
+    time.sleep(1.5)
+    keys(pane, "-l", "--", text)
+    time.sleep(0.2)
+    keys(pane, "Enter")
+    return done(True, f"Started in its own copy of {project}.", folder=folder)
+
+
+def task_changes(folder: str, main_branch: str, branch: str) -> tuple[int, bool]:
+    ahead = git(folder, "rev-list", "--count", f"{main_branch}..{branch}").stdout.strip()
+    return (int(ahead) if ahead.isdigit() else 0), bool(git(folder, "status", "--porcelain").stdout.strip())
+
+
+def task_finish(request: dict, project: str, merge: bool) -> int:
+    """merge: commit the copy's changes and merge them into the project; otherwise close and drop the copy."""
+    task = str(request.get("task", ""))
+    if not TASK_ID.match(task):
+        return done(False, "That task isn't known here.")
+    main, branch = os.path.join(PROJECTS, project), f"ithaca/task-{task}"
+    folder = os.path.join(PROJECTS, ".ithaca-worktrees", project, f"task-{task}")
+    win, pane = task_window(task)
+    if merge and not os.path.isdir(folder):
+        return done(False, "Its copy of the project is gone, so there's nothing to merge.")
+    if merge:
+        if ith_prompt.agent_state(f"{project}~task-{task}") == "working":
+            return done(False, "Claude is still working on it.")
+        target = git(main, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+        if not target:
+            return done(False, f"{project} isn't on a branch right now, so nothing was merged.")
+        if git(main, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            return done(False, f"{project} has uncommitted changes of its own. Commit or stash them first.")
+        if git(folder, "status", "--porcelain").stdout.strip():
+            git(folder, "add", "-A", "--", ".", ":!**/__pycache__/**", ":!**/*.pyc", ":!**/.pytest_cache/**", ":!**/node_modules/**")
+            who = [] if git(main, "config", "user.email").stdout.strip() else ["-c", "user.name=Ithaca task", "-c", "user.email=ithaca@localhost"]
+            if git(folder, *who, "commit", "-q", "-m", f"Coding task {task}").returncode != 0:
+                return done(False, "Couldn't save the task's changes as a commit.")
+        ahead, _ = task_changes(folder, target, branch)
+        if ahead == 0:
+            return done(False, "The task didn't change anything, so there's nothing to merge.")
+        who = [] if git(main, "config", "user.email").stdout.strip() else ["-c", "user.name=Ithaca task", "-c", "user.email=ithaca@localhost"]
+        merged = git(main, *who, "merge", "--no-ff", "-q", "-m", f"Merge coding task {task}", branch)
+        if merged.returncode != 0:
+            git(main, "merge", "--abort")
+            return done(False, f"Merging into {target} hit a conflict, so nothing changed. Open the task to sort it out.")
+    if win:
+        subprocess.run(["tmux", "kill-window", "-t", win], timeout=5)
+    if os.path.isdir(folder):
+        ahead, dirty = task_changes(folder, git(main, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "HEAD", branch)
+        if merge or (not dirty and ahead == 0) or request.get("discard"):
+            git(main, "worktree", "remove", "--force", folder)
+            git(main, "branch", "-D", branch)
+        else:
+            return done(True, f"Closed. Its unmerged work is kept on branch {branch}.")
+    for ext in ("state", "turn", "started"):
+        try:
+            os.remove(os.path.join(ith_prompt.STATE_DIR, f"claude__{project}~task-{task}.{ext}"))
+        except OSError:
+            pass
+    return done(True, "Merged into the project." if merge else "Closed.")
 
 
 TRUST_ASK = "Is this a project you created or one you trust"
@@ -146,6 +318,13 @@ def voice_command(request: dict) -> int:
         return done(True, "", projects=projects())
     if action == "board":
         return done(True, "", board=board())
+    if action in ("task_start", "task_merge", "task_close"):
+        project = str(request.get("project", ""))
+        if project not in projects():
+            return done(False, "There's no project by that name.")
+        if action == "task_start":
+            return task_start(request, project)
+        return task_finish(request, project, merge=action == "task_merge")
     if action == "new_project":
         name = str(request.get("name", "")).strip().lower()
         if not NEW_NAME.match(name):
@@ -213,7 +392,7 @@ def main() -> int:
         return done(False, "The request wasn't readable.")
     if not isinstance(request, dict):
         return done(False, "The request wasn't readable.")
-    if request.get("action") in ("projects", "send", "new_project", "status", "open", "board"):
+    if request.get("action") in ("projects", "send", "new_project", "status", "open", "board", "task_start", "task_merge", "task_close"):
         return voice_command(request)
     pane, expected, action = str(request.get("pane", "")), str(request.get("fingerprint", "")), request.get("action")
     window = ith_prompt.pane_window(pane)

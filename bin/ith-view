@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# Opens one project's Claude window on its own screen: ith-view <project> [view-id]
+# Opens one project's Claude window on its own screen: ith-view <project> [view-id] [task-id]
 # Used by Command Center's Coding tab (a terminal in the page). It joins the workspace as a second view of the
 # same windows, so it doesn't move what your other screens show, and the view goes away when you close it.
 . /opt/ithaca/bin/ith-lib
-proj="${1:-}"; id="${2:-$$}"
+proj="${1:-}"; id="${2:-$$}"; task="${3:-}"
+case "$task" in *[!a-f0-9]*) echo "Bad task id"; exit 2 ;; esac
 case "$id" in *[!a-z0-9]*|'') echo "Bad view id"; exit 2 ;; esac
 case "$proj" in ''|.*|*/*|*' '*) echo "Usage: ith-view <project>"; exit 2 ;; esac
 [ -d "$ITH_PROJECTS/$proj" ] || { echo "There's no project called $proj in Ithaca."; exit 1; }
 /opt/ithaca/bin/ith-start >/dev/null 2>&1
-win="$(ith_windows | awk -F'|' -v p="$proj" '$2=="claude" && $3==p {print $1; exit}')"
+if [ -n "$task" ]; then   # a coding task's own window
+  win="$(tmux list-windows -t "=$ITH_SESSION" -F '#{window_id}|#{@ith_task}' | awk -F'|' -v t="$task" '$2==t {print $1; exit}')"
+  [ -n "$win" ] || { echo "That task's window is closed."; exit 1; }
+else
+  win="$(ith_windows | awk -F'|' -v p="$proj" '$2=="claude" && $3==p {print $1; exit}')"
+fi
 if [ -z "$win" ]; then
   /opt/ithaca/bin/ith-go open claude "$proj" restore >/dev/null 2>&1
   win="$(ith_windows | awk -F'|' -v p="$proj" '$2=="claude" && $3==p {print $1; exit}')"

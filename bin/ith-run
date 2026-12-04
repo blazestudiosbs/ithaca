@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts an agent in the current folder.  ith-run <claude|local> [restore]
+# Starts an agent in the current folder.  ith-run <claude|local|task> [restore]
 # After a restart ("restore") it continues the last conversation in that project, or starts a new one.
 # Local AI waits for your home models when they're offline (laptop asleep), instead of failing.
 # When the agent exits, its tab chip goes away.
@@ -25,10 +25,10 @@ local_first() {
 routed_claude() {
   local port="${ITHACA_ROUTER_PORT:-8765}" cfg="$HOME/.claude-local" log="$ITH_STATE/route.jsonl"
   if ! curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/health"; then
-    ( flock -n 9 || exit 0
+    ( flock -n 9 || exit 0   # one router per port (task windows may use another machine's models on their own port)
       setsid nohup /opt/ithaca/bin/ith-router --port "$port" --log "$log" >"$ITH_STATE/router.out" 2>&1 < /dev/null &
       for _ in $(seq 1 20); do curl -s -m 1 -o /dev/null "http://127.0.0.1:$port/health" && break; sleep 0.25; done
-    ) 9>"$ITH_STATE/router.lock"
+    ) 9>"$ITH_STATE/router-$port.lock"
   fi
   # Its own settings folder (so this never touches your Claude login), sharing your hooks, commands and skills.
   mkdir -p "$cfg"
@@ -49,13 +49,25 @@ routed_claude() {
   ANTHROPIC_MODEL=local-main ANTHROPIC_SMALL_FAST_MODEL=local-small ANTHROPIC_DEFAULT_HAIKU_MODEL=local-small \
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 MCP_TOOL_TIMEOUT=1900000 ENABLE_TOOL_SEARCH=false \
     claude --strict-mcp-config --mcp-config "$mcp" --append-system-prompt "$(cat /opt/ithaca/config/claude/local-first.md)" \
-      --allowedTools mcp__handoff__hand_to_claude --disallowedTools "WebSearch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit" "$@"
+      --allowedTools "mcp__handoff__hand_to_claude${ITHACA_EXTRA_ALLOWED:+,$ITHACA_EXTRA_ALLOWED}" --disallowedTools "WebSearch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit" "$@"
 }
 case "$group" in
   claude)
     command -v claude >/dev/null || { echo "Claude Code isn't installed yet. Restart the workspace or run: curl -fsSL https://claude.ai/install.sh | bash"; read -r; exit 1; }
     if local_first; then agent=routed_claude; else agent=claude; fi
     if [ "$restore" = restore ]; then resume "$agent"; else run "$agent"; fi ;;
+  task)
+    # A coding task from Command Center, in its own copy of the project. Command Center picked the machine:
+    # home models (ITHACA_OLLAMA_URL / ITHACA_ROUTER_PORT set for that machine) or the real Claude
+    # (ITHACA_ROUTER=off, ITHACA_TASK_MODEL). When Claude exits, the window closes.
+    command -v claude >/dev/null || { echo "Claude Code isn't installed yet."; read -r; exit 1; }
+    # Auto mode's safety check can't pass through the local router, so a task on home models works in accept-edits
+    # mode in its own copy: edits go ahead, and so do the usual test and build commands; anything else asks you.
+    if local_first; then
+      ITHACA_EXTRA_ALLOWED="Bash(python3 -m unittest:*),Bash(python -m unittest:*),Bash(python3 -m pytest:*),Bash(python -m pytest:*),Bash(pytest:*),Bash(npm test:*),Bash(npm run test:*),Bash(npm run build:*),Bash(npm run lint:*),Bash(python3 test_*),Bash(python test_*),Bash(node --test:*),Bash(go test:*),Bash(cargo test:*),Bash(cargo build:*)" \
+        routed_claude --permission-mode acceptEdits
+    elif [ -n "${ITHACA_TASK_MODEL:-}" ]; then claude --model "$ITHACA_TASK_MODEL"
+    else claude; fi ;;
   local)
     if [ -n "${ITHACA_OLLAMA_URL:-}" ]; then
       until curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; do
