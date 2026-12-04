@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Answers Claude for you when you reply by voice through Command Center. The only command Command Center's
+key may run (its authorized_keys line forces it), so that key can do nothing else here.
+
+Reads one JSON request on stdin and prints one JSON result:
+  {"pane": "%3", "fingerprint": "...", "action": "choose", "key": "1"}   pick a dialog option
+  {"pane": "%3", "fingerprint": "...", "action": "escape"}               "no": cancel the dialog (Esc)
+  {"pane": "%3", "fingerprint": "...", "action": "type", "text": "..."}  type a reply into Claude's input
+Voice commands (the owner said "Vera, ...", heard it read back and said yes):
+  {"action": "projects"}                               the project folders, to match a spoken name
+  {"action": "send", "project": "x", "text": "..."}    type an instruction into that project's Claude (opens it)
+  {"action": "new_project", "name": "x"}               make an empty project folder (git) and open Claude in it
+  {"action": "status", "project": "x"}                 what that project's Claude is doing
+  {"action": "open", "project": "x"}                   open Claude in that project
+  {"action": "board"}                                  every open Claude window: project, state and any question
+These reach only Claude windows and project folders: no shell, no raw keys, no permission changes.
+Nothing happens unless the pane is a Claude window of Ithaca and still shows exactly what you were asked about
+(the fingerprint): an answer can never land on a different question. Options that change Claude's standing
+permissions ("don't ask again") are refused.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ith_prompt  # noqa: E402
+
+MAX_TEXT = 4000
+
+
+def done(ok: bool, message: str, **extra) -> int:
+    print(json.dumps({"ok": ok, "message": message, **extra}))
+    return 0 if ok else 1
+
+
+PROJECTS = os.environ.get("ITHACA_PROJECTS") or os.path.expanduser("~/projects")
+SESSION = os.environ.get("ITHACA_SESSION") or "main"
+PROJECT_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$", re.IGNORECASE)
+NEW_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+
+
+def projects() -> list[str]:
+    try:
+        return sorted(name for name in os.listdir(PROJECTS)
+                      if not name.startswith(".") and PROJECT_NAME.match(name) and os.path.isdir(os.path.join(PROJECTS, name)))
+    except OSError:
+        return []
+
+
+def claude_pane(project: str):
+    """The pane of the project's Claude window, or None when it isn't open."""
+    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{pane_id}|#{@ith_group}|#{@ith_proj}"],
+                         capture_output=True, text=True, timeout=5)
+    for line in out.stdout.splitlines():
+        pane, _, rest = line.partition("|")
+        group, _, proj = rest.partition("|")
+        if group == "claude" and proj == project:
+            return pane
+    return None
+
+
+def board() -> list[dict]:
+    """One row per open Claude window: what it's doing and, when it's asking something, the question."""
+    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{pane_id}|#{@ith_group}|#{@ith_proj}"],
+                         capture_output=True, text=True, timeout=5)
+    rows = []
+    for line in out.stdout.splitlines():
+        pane, _, rest = line.partition("|")
+        group, _, proj = rest.partition("|")
+        if group != "claude" or not proj:
+            continue
+        dialog = ith_prompt.parse(ith_prompt.capture(pane))
+        try:   # when its current turn began (Claude's prompt hook writes it)
+            with open(os.path.join(ith_prompt.STATE_DIR, f"claude__{proj.replace('/', '_').replace(':', '_')}.turn")) as fh:
+                turn = int(fh.read().strip() or 0)
+        except (OSError, ValueError):
+            turn = 0
+        rows.append({"project": proj, "state": "asking" if dialog else ith_prompt.agent_state(proj),
+                     "question": (dialog or {}).get("question", "")[:300], "turn": turn})
+    return rows
+
+
+TRUST_ASK = "Is this a project you created or one you trust"
+
+
+def trust_new_folder(pane: str) -> None:
+    """Only for a folder this script just made (empty, fresh git): answer Claude's trust question with Yes."""
+    for _ in range(20):
+        screen = ith_prompt.capture(pane, 40)
+        if TRUST_ASK not in screen:
+            return
+        lines = [l.strip() for l in screen.splitlines() if l.strip()]
+        picked = next((l for l in lines if l.startswith("❯")), "")
+        if "Yes, I trust this folder" in picked:
+            keys(pane, "Enter")
+        elif "No, exit" in picked:
+            keys(pane, "Down")
+        time.sleep(0.5)
+
+
+def open_claude(project: str):
+    """Opens the project's Claude window (without switching the screen to it) and waits for Claude to start."""
+    subprocess.run(["/opt/ithaca/bin/ith-go", "open", "claude", project, "restore"], timeout=30, capture_output=True)
+    for _ in range(40):
+        pane = claude_pane(project)
+        if pane and ">" in ith_prompt.capture(pane, 30):
+            time.sleep(1.5)
+            return pane
+        time.sleep(0.5)
+    return claude_pane(project)
+
+
+def answer_questions(pane: str, expected: str, marker: dict, request: dict) -> int:
+    """Claude's multiple-choice question: one number per question; with several, then "1" on the review screen."""
+    questions = marker.get("questions") or []
+    if marker.get("fingerprint") != expected or not questions:
+        return done(False, "That question has changed, so nothing was answered.")
+    screen = ith_prompt.capture(pane)
+    if questions[0]["question"][:60] not in screen and not any(q["question"][:60] in screen for q in questions):
+        return done(False, "That question isn't on screen any more, so nothing was answered.")
+    if request.get("action") == "escape":
+        keys(pane, "Escape")
+        return done(True, "Cancelled.")
+    if any(q.get("multi") for q in questions):
+        return done(False, "Questions where you pick several are answered on screen.")
+    choices = [str(c) for c in (request.get("choices") or [])]
+    if len(choices) != len(questions) or any(not c.isdigit() or not 1 <= int(c) <= len(q["options"]) for c, q in zip(choices, questions)):
+        return done(False, "Those answers don't fit the question.")
+    for choice in choices:
+        keys(pane, choice)
+        time.sleep(0.8)
+    if len(questions) > 1:
+        if "Submit answers" not in ith_prompt.capture(pane):
+            return done(False, "The answers didn't line up on screen; check it there.")
+        keys(pane, "1")
+    picked = ", ".join(q["options"][int(c) - 1]["label"] for c, q in zip(choices, questions))
+    return done(True, f"Answered: {picked}.")
+
+
+def voice_command(request: dict) -> int:
+    action = request.get("action")
+    if action == "projects":
+        return done(True, "", projects=projects())
+    if action == "board":
+        return done(True, "", board=board())
+    if action == "new_project":
+        name = str(request.get("name", "")).strip().lower()
+        if not NEW_NAME.match(name):
+            return done(False, "Project names are 2 to 41 letters, numbers and dashes.")
+        path = os.path.join(PROJECTS, name)
+        if os.path.exists(path):
+            return done(False, f"There's already a project called {name}.")
+        os.makedirs(path)
+        subprocess.run(["git", "init", "-q", path], timeout=20, check=False)
+        subprocess.run(["/opt/ithaca/bin/ith-go", "open", "claude", name, "restore"], timeout=30, capture_output=True)
+        for _ in range(40):
+            pane = claude_pane(name)
+            if pane and TRUST_ASK in ith_prompt.capture(pane, 40):
+                trust_new_folder(pane)
+                break
+            if pane and ">" in ith_prompt.capture(pane, 30):
+                break
+            time.sleep(0.5)
+        pane = open_claude(name)
+        return done(bool(pane), f"Started {name} with Claude open in it." if pane else f"Made {name}, but Claude didn't open.")
+    project = str(request.get("project", ""))
+    if project not in projects():
+        return done(False, "There's no project by that name.")
+    if action == "open":
+        pane = claude_pane(project) or open_claude(project)
+        return done(bool(pane), f"Claude is open in {project}." if pane else f"Claude wouldn't open in {project}.")
+    if action == "status":
+        pane = claude_pane(project)
+        if not pane:
+            return done(True, f"Claude isn't open in {project}.", state="closed")
+        dialog = ith_prompt.parse(ith_prompt.capture(pane))
+        state = "asking" if dialog else ith_prompt.agent_state(project)
+        return done(True, "", state=state, question=(dialog or {}).get("question", ""))
+    if action == "send":
+        text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
+        if not text:
+            return done(False, "There was nothing to send.")
+        pane = claude_pane(project) or open_claude(project)
+        if not pane:
+            return done(False, f"Claude wouldn't open in {project}.")
+        screen = ith_prompt.capture(pane)
+        if TRUST_ASK in screen:
+            return done(False, f"Claude in {project} is asking whether you trust this folder. Open it and answer, then it starts.")
+        if ith_prompt.parse(screen):
+            return done(False, f"Claude in {project} is waiting on a question first, so nothing was sent.")
+        busy = ith_prompt.agent_state(project) == "working"
+        keys(pane, "-l", "--", text)
+        time.sleep(0.2)
+        keys(pane, "Enter")
+        return done(True, f"Sent to Claude in {project}." + (" It was busy, so it's queued." if busy else ""))
+    return done(False, "Unknown command.")
+
+
+def keys(pane: str, *args: str) -> None:
+    subprocess.run(["tmux", "send-keys", "-t", pane, *args], check=True, timeout=5)
+
+
+def main() -> int:
+    command = (os.environ.get("SSH_ORIGINAL_COMMAND") or "ith-answer").split()
+    if not command or os.path.basename(command[0]) != "ith-answer":
+        return done(False, "Only ith-answer may run with this key.")
+    try:
+        request = json.loads(sys.stdin.read(20000) or "{}")
+    except ValueError:
+        return done(False, "The request wasn't readable.")
+    if not isinstance(request, dict):
+        return done(False, "The request wasn't readable.")
+    if request.get("action") in ("projects", "send", "new_project", "status", "open", "board"):
+        return voice_command(request)
+    pane, expected, action = str(request.get("pane", "")), str(request.get("fingerprint", "")), request.get("action")
+    window = ith_prompt.pane_window(pane)
+    if not window or window[0] != "claude":
+        return done(False, "That Claude window isn't open any more.")
+    marker = ith_prompt.read_marker(pane)
+    if marker and marker.get("kind") == "question" and action in ("answer_questions", "escape"):
+        return answer_questions(pane, expected, marker, request)
+    dialog = ith_prompt.parse(ith_prompt.capture(pane))
+
+    if action in ("choose", "escape"):
+        if not dialog or ith_prompt.fingerprint(dialog) != expected:
+            return done(False, "The question on screen has changed, so nothing was answered.")
+        if action == "escape":
+            keys(pane, "Escape")
+            return done(True, "Cancelled.")
+        option = next((o for o in dialog["options"] if o["key"] == str(request.get("key", ""))), None)
+        if not option:
+            return done(False, "That option isn't on screen.")
+        if ith_prompt.STANDING.search(option["label"]):
+            return done(False, "Options that change Claude's permissions for good are answered on screen.")
+        keys(pane, option["key"])
+        time.sleep(0.5)
+        still = ith_prompt.parse(ith_prompt.capture(pane))
+        if still and ith_prompt.fingerprint(still) == expected:
+            keys(pane, "Enter")   # this dialog moves the pointer on a number rather than choosing at once
+        return done(True, f"Chose: {option['label']}")
+
+    if action == "type":
+        marker = ith_prompt.read_marker(pane)
+        if dialog or not marker or marker.get("fingerprint") != expected:
+            return done(False, "Claude isn't waiting for that reply any more, so nothing was typed.")
+        if ith_prompt.agent_state(window[1]) == "working":
+            return done(False, "Claude is busy again, so nothing was typed.")
+        text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
+        if not text:
+            return done(False, "There was nothing to type.")
+        keys(pane, "-l", "--", text)
+        time.sleep(0.2)
+        keys(pane, "Enter")
+        return done(True, "Sent.")
+
+    return done(False, "Unknown answer.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (subprocess.SubprocessError, OSError):
+        sys.exit(done(False, "Ithaca couldn't reach that window."))

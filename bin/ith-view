@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Opens one project's Claude window on its own screen: ith-view <project>
+# Used by Command Center's Coding tab (a terminal in the page). It joins the workspace as a second view of the
+# same windows, so it doesn't move what your other screens show, and the view goes away when you close it.
+. /opt/ithaca/bin/ith-lib
+proj="${1:-}"
+case "$proj" in ''|.*|*/*|*' '*) echo "Usage: ith-view <project>"; exit 2 ;; esac
+[ -d "$ITH_PROJECTS/$proj" ] || { echo "There's no project called $proj in Ithaca."; exit 1; }
+/opt/ithaca/bin/ith-start >/dev/null 2>&1
+win="$(ith_windows | awk -F'|' -v p="$proj" '$2=="claude" && $3==p {print $1; exit}')"
+if [ -z "$win" ]; then
+  /opt/ithaca/bin/ith-go open claude "$proj" restore >/dev/null 2>&1
+  win="$(ith_windows | awk -F'|' -v p="$proj" '$2=="claude" && $3==p {print $1; exit}')"
+fi
+view="view-$$"
+tmux new-session -d -t "=$ITH_SESSION" -s "$view" || exit 1
+tmux set-option -t "$view" destroy-unattached on
+tmux set-option -t "$view" window-size latest
+[ -n "$win" ] && tmux select-window -t "$view:$win"
+exec tmux attach -t "=$view"
