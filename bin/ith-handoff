@@ -72,7 +72,10 @@ def pick_model(args: dict, env: dict) -> str | None:
     if fixed:
         return fixed if MODEL_NAME.match(fixed) else None
     picker = os.environ.get("ITHACA_MODEL_PICKER", "").strip()
-    if not picker:
+    if not picker:   # our own picker, unless you set another (or "off" for Claude Code's default)
+        builtin = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ith-model-pick")
+        picker = shlex.quote(builtin) if os.path.exists(builtin) else ""
+    if not picker or picker == "off":
         return None
     try:
         done = subprocess.run(shlex.split(picker), input=json.dumps({k: args.get(k, "") for k in ("task", "why", "notes")}),

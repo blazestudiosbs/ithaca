@@ -41,6 +41,13 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
   stop answering, the home model decides the job is beyond it, or you start a message with `!claude`. Every
   decision is logged in `~/.local/state/ithaca/route.jsonl` (no prompt text). If the home models are asleep when
   the tab opens, it's plain Claude; `ITHACA_ROUTER=off` turns routing off.
+- **Model picker** (`ith-model-pick`): each hand-off runs on Haiku, Sonnet or Opus. A model you name ("use opus")
+  wins; otherwise small mechanical jobs get Haiku, hard ones (refactors, concurrency, security, migrations, many
+  files, repeated failures) get Opus, the rest Sonnet. Near your limits it steps down: Opus becomes Sonnet at 80% of
+  the 5-hour or 85% of the weekly limit, and anything becomes cheaper at 95%. `ITHACA_HANDOFF_MODEL` fixes one model;
+  `ITHACA_MODEL_PICKER` swaps in another picker (`off` = Claude Code's default).
+- **Claude usage**: the top bar shows the 5-hour, weekly and (with `ITHACA_MONTHLY_BUDGET`) monthly limits as one
+  bar, a colour each, smaller ones drawn over larger ones; Alt+K → Claude usage has the detail (`ith-usage`).
 - **Projects**: each folder in your projects folder can be open in Claude. The second line of
   the top bar lists what's open in the current tab, with a dot for working (●), waiting for you (◐) or idle (○).
 - **The robot** in the top-left corner sums it up: ◕‿◕ something's working, ◕?◕ something's waiting for you,

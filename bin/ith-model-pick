@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Picks which Claude model a hand-off runs on: haiku, sonnet or opus.
+
+ith-handoff runs it (ITHACA_MODEL_PICKER) with the job as JSON on stdin ({"task", "why", "notes"}) and takes the
+first line it prints; the second line says why. Fixed rules, no model call, so it costs nothing and takes no time.
+
+  1. You named one ("use opus", "with sonnet", "haiku") -> that one.
+  2. Rate the job: small mechanical work (rename, typo, comment, docs, formatting, version bump) -> haiku;
+     hard work (architecture, concurrency, security, migrations, flaky or race bugs, many files, a job the home
+     models already failed at several times with long errors) -> opus; everything else -> sonnet.
+  3. Spare your limits: when the 5-hour limit is at ITHACA_PICK_SAVE_AT (default 80%) or the weekly limit at
+     ITHACA_PICK_SAVE_WEEK (default 85%), opus becomes sonnet; at 95% of either, sonnet becomes haiku.
+     Something you named yourself is never changed.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+
+ORDER = ["haiku", "sonnet", "opus"]
+NAMED = re.compile(r"\b(?:use|with|on|via|run (?:it )?on)\s+(haiku|sonnet|opus)\b|^\s*!?(?:claude\s+)?(haiku|sonnet|opus)\b", re.I)
+SMALL = re.compile(r"\b(rename|typo|spelling|comment|docstring|readme|docs?|format(?:ting)?|lint|whitespace|bump|version"
+                   r"|changelog|log message|wording|copy ?edit|translate)\b", re.I)
+HARD = re.compile(r"\b(architect\w*|redesign|refactor\w*|concurren\w*|race condition|deadlock|security|authenticat\w*|authoriz\w*"
+                  r"|crypt\w*|migrat\w*|schema|performance|optimi[sz]\w*|memory leak|flaky|intermittent|distributed"
+                  r"|across (?:the )?(?:code|repo|project)|whole (?:code|repo|project)|many files|every file|from scratch"
+                  r"|algorithm|compiler|parser|protocol)\b", re.I)
+
+
+def limits() -> dict:
+    """The 5-hour and weekly used percentages from ith-usage (same readings as the top bar)."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ith-usage")
+        loader = importlib.machinery.SourceFileLoader("ith_usage", path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        lim = mod.limits()
+        return {k: lim[k]["used"] for k in ("five_hour", "seven_day") if k in lim}
+    except Exception:  # noqa: BLE001 - no reading means no saving, never a failed pick
+        return {}
+
+
+def rate(job: dict) -> tuple[str, str]:
+    task, why, notes = (str(job.get(k) or "") for k in ("task", "why", "notes"))
+    text = f"{task}\n{why}"
+    files = len(set(re.findall(r"[\w./-]+\.(?:py|js|jsx|ts|tsx|go|rs|java|kt|c|cc|cpp|h|rb|php|sh|sql|css|html)\b", task + notes)))
+    errors = len(re.findall(r"error|exception|traceback|failed", notes, re.I))
+    if HARD.search(text) or files >= 5 or (errors >= 3 and len(notes) > 1500):
+        reason = (f"hard: {HARD.search(text).group(0)}" if HARD.search(text)
+                  else f"touches {files} files" if files >= 5 else "the home models failed repeatedly")
+        return "opus", reason
+    if SMALL.search(task) and len(task) < 400 and files <= 2:
+        return "haiku", f"small: {SMALL.search(task).group(0)}"
+    return "sonnet", "ordinary job"
+
+
+def pick(job: dict, usage: dict | None = None) -> tuple[str, str]:
+    named = NAMED.search(f"{job.get('task') or ''}")
+    if named:
+        return (named.group(1) or named.group(2)).lower(), "you asked for it"
+    model, reason = rate(job)
+    usage = limits() if usage is None else usage
+    five, week = usage.get("five_hour", 0), usage.get("seven_day", 0)
+    save_at = float(os.environ.get("ITHACA_PICK_SAVE_AT", 80))
+    save_week = float(os.environ.get("ITHACA_PICK_SAVE_WEEK", 85))
+    if max(five, week) >= 95 and model != "haiku":
+        return ORDER[ORDER.index(model) - 1], f"{reason}; stepped down, limits at {max(five, week):.0f}%"
+    if model == "opus" and (five >= save_at or week >= save_week):
+        return "sonnet", f"{reason}; sonnet to spare limits (5h {five:.0f}%, week {week:.0f}%)"
+    return model, reason
+
+
+def main() -> int:
+    try:
+        job = json.loads(sys.stdin.read(200000) or "{}")
+    except ValueError:
+        job = {}
+    model, reason = pick(job if isinstance(job, dict) else {})
+    print(model)
+    print(reason)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
