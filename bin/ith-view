@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Opens one project's Claude window on its own screen: ith-view <project>
+# Opens one project's Claude window on its own screen: ith-view <project> [view-id]
 # Used by Command Center's Coding tab (a terminal in the page). It joins the workspace as a second view of the
 # same windows, so it doesn't move what your other screens show, and the view goes away when you close it.
 . /opt/ithaca/bin/ith-lib
-proj="${1:-}"
+proj="${1:-}"; id="${2:-$$}"
+case "$id" in *[!a-z0-9]*|'') echo "Bad view id"; exit 2 ;; esac
 case "$proj" in ''|.*|*/*|*' '*) echo "Usage: ith-view <project>"; exit 2 ;; esac
 [ -d "$ITH_PROJECTS/$proj" ] || { echo "There's no project called $proj in Ithaca."; exit 1; }
 /opt/ithaca/bin/ith-start >/dev/null 2>&1
@@ -12,9 +13,9 @@ if [ -z "$win" ]; then
   /opt/ithaca/bin/ith-go open claude "$proj" restore >/dev/null 2>&1
   win="$(ith_windows | awk -F'|' -v p="$proj" '$2=="claude" && $3==p {print $1; exit}')"
 fi
-view="view-$$"
-tmux new-session -d -t "=$ITH_SESSION" -s "$view" || exit 1
-tmux set-option -t "$view" destroy-unattached on
-tmux set-option -t "$view" window-size latest
-[ -n "$win" ] && tmux select-window -t "$view:$win"
-exec tmux attach -t "=$view"
+view="view-$id"   # the caller can end it with: tmux kill-session -t view-<id>
+# Attach as it's created, then mark it to vanish when closed (marking it first would end it at once).
+if [ -n "$win" ]; then
+  exec tmux new-session -t "=$ITH_SESSION" -s "$view" \; set-option destroy-unattached on \; set-option window-size latest \; select-window -t "$win"
+fi
+exec tmux new-session -t "=$ITH_SESSION" -s "$view" \; set-option destroy-unattached on \; set-option window-size latest
