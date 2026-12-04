@@ -34,6 +34,9 @@ ARG ABTOP_VERSION=0.5.5
 ARG ABTOP_SHA256=ae2f264561c11751748b4a6fb254a1648d5951fb541cf6d8e074f2cf75bdedf8
 ARG OPENCODE_VERSION=2.3.0
 ARG OPENCODE_SHA256=fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b
+# GitHub CLI: Claude Code's status line uses it for the branch's pull request.
+ARG GH_VERSION=2.104.0
+ARG GH_SHA256=98cb101ad87dbbd3f6b2f2bfcbd43197ccd07643140121d8a9cfaa91eadbc24e
 RUN set -eux; cd /tmp; \
     fetch() { curl -fsSLo "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
     fetch node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" "$NODE_SHA256"; \
@@ -48,9 +51,11 @@ RUN set -eux; cd /tmp; \
     tar -xJf abtop.txz -C /usr/local/bin --strip-components=1 abtop-x86_64-unknown-linux-gnu/abtop; \
     fetch opencode.tgz "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" "$OPENCODE_SHA256"; \
     tar -xzf opencode.tgz -C /usr/local/bin opencode; \
+    fetch gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256"; \
+    tar -xzf gh.tgz -C /usr/local/bin --strip-components=2 "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
     rm -f /tmp/*.t*; \
     node --version; starship --version | head -1; lazygit --version | head -c 60; echo; \
-    for b in sidecar abtop opencode; do test -x "/usr/local/bin/$b"; done
+    for b in sidecar abtop opencode gh; do test -x "/usr/local/bin/$b"; done
 
 # The person using the workspace. Sudo works inside the container only.
 RUN userdel -r ubuntu 2>/dev/null || true; \
