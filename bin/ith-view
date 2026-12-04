@@ -16,6 +16,6 @@ fi
 view="view-$id"   # the caller can end it with: tmux kill-session -t view-<id>
 # Attach as it's created, then mark it to vanish when closed (marking it first would end it at once).
 if [ -n "$win" ]; then
-  exec tmux new-session -t "=$ITH_SESSION" -s "$view" \; set-option destroy-unattached on \; set-option window-size latest \; select-window -t "$win"
+  exec tmux new-session -t "=$ITH_SESSION" -s "$view" \; set-option destroy-unattached on \; select-window -t "$win"
 fi
-exec tmux new-session -t "=$ITH_SESSION" -s "$view" \; set-option destroy-unattached on \; set-option window-size latest
+exec tmux new-session -t "=$ITH_SESSION" -s "$view" \; set-option destroy-unattached on
