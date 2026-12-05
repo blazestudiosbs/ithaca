@@ -12,12 +12,14 @@ Voice commands (the owner said "Vera, ...", heard it read back and said yes):
   {"action": "new_project", "name": "x"}               make an empty project folder (git) and open Claude in it
   {"action": "status", "project": "x"}                 what that project's Claude is doing
   {"action": "open", "project": "x"}                   open Claude in that project
+  {"action": "trust", "project": "x"}                  answer Claude's folder-trust question with Yes (owner's button)
   {"action": "board"}                                  every open Claude window: project, state and any question
 Coding tasks (Command Center's Coding tab), each in its own copy of the project (branch ithaca/task-<id>):
   {"action": "task_start", "project": "x", "task": "<id>", "text": "...", "machine": {...}}
   {"action": "task_merge", "project": "x", "task": "<id>"}    merge its work into the project, then close it
   {"action": "task_close", "project": "x", "task": "<id>", "discard": false}   close (unmerged work is kept)
-These reach only Claude windows and project folders: no shell, no raw keys, no permission changes.
+These reach only Claude windows and project folders: no shell, no raw keys, and no permission changes beyond
+answering the folder-trust question when the owner presses Trust.
 Nothing happens unless the pane is a Claude window of Ithaca and still shows exactly what you were asked about
 (the fingerprint): an answer can never land on a different question. Options that change Claude's standing
 permissions ("don't ask again") are refused.
@@ -276,7 +278,8 @@ TRUST_ASK = "Is this a project you created or one you trust"
 
 
 def trust_new_folder(pane: str) -> None:
-    """Only for a folder this script just made (empty, fresh git): answer Claude's trust question with Yes."""
+    """Answers Claude's trust question with Yes: for a folder this script just made (empty, fresh git), or when
+    the owner pressed Trust for that project in Command Center."""
     for _ in range(20):
         screen = ith_prompt.capture(pane, 40)
         if TRUST_ASK not in screen:
@@ -365,6 +368,22 @@ def voice_command(request: dict) -> int:
     project = str(request.get("project", ""))
     if project not in projects():
         return done(False, "There's no project by that name.")
+    if action == "trust":   # the owner pressed Trust in Command Center (a phone has no arrow keys for the dialog)
+        if project_trusted(os.path.join(PROJECTS, project)):
+            return done(True, f"Claude already trusts {project}.")
+        if not claude_pane(project):
+            subprocess.run(["/opt/ithaca/bin/ith-go", "open", "claude", project, "restore"], timeout=30, capture_output=True)
+        for _ in range(40):
+            pane = claude_pane(project)
+            if pane and TRUST_ASK in ith_prompt.capture(pane, 40):
+                trust_new_folder(pane)
+                break
+            time.sleep(0.5)
+        for _ in range(10):
+            if project_trusted(os.path.join(PROJECTS, project)):
+                return done(True, f"Claude now trusts {project}.")
+            time.sleep(0.5)
+        return done(False, f"Claude didn't ask about {project}, or didn't save the answer. Open it and check.")
     if action == "open":
         pane = claude_pane(project) or open_claude(project)
         return done(bool(pane), f"Claude is open in {project}." if pane else f"Claude wouldn't open in {project}.")
@@ -409,7 +428,7 @@ def main() -> int:
         return done(False, "The request wasn't readable.")
     if not isinstance(request, dict):
         return done(False, "The request wasn't readable.")
-    if request.get("action") in ("projects", "send", "new_project", "status", "open", "board", "task_start", "task_merge", "task_close"):
+    if request.get("action") in ("projects", "send", "new_project", "status", "open", "trust", "board", "task_start", "task_merge", "task_close"):
         return voice_command(request)
     pane, expected, action = str(request.get("pane", "")), str(request.get("fingerprint", "")), request.get("action")
     window = ith_prompt.pane_window(pane)
