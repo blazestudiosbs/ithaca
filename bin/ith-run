@@ -62,9 +62,10 @@ case "$group" in
     # (ITHACA_ROUTER=off, ITHACA_TASK_MODEL). When Claude exits, the window closes.
     command -v claude >/dev/null || { echo "Claude Code isn't installed yet."; read -r; exit 1; }
     # Auto mode's safety check can't pass through the local router, so a task on home models works in accept-edits
-    # mode in its own copy: edits go ahead, and so do the usual test and build commands; anything else asks you.
+    # mode in its own copy: edits go ahead, and so do the usual test and build commands and Ariadne's tunnel (its key
+    # only reaches the breakdown's device, and anything that changes it waits for your Approve); anything else asks you.
     if local_first; then
-      ITHACA_EXTRA_ALLOWED="Bash(python3 -m unittest:*),Bash(python -m unittest:*),Bash(python3 -m pytest:*),Bash(python -m pytest:*),Bash(pytest:*),Bash(npm test:*),Bash(npm run test:*),Bash(npm run build:*),Bash(npm run lint:*),Bash(python3 test_*),Bash(python test_*),Bash(node --test:*),Bash(go test:*),Bash(cargo test:*),Bash(cargo build:*)" \
+      ITHACA_EXTRA_ALLOWED="Bash(python3 -m unittest:*),Bash(python -m unittest:*),Bash(python3 -m pytest:*),Bash(python -m pytest:*),Bash(pytest:*),Bash(npm test:*),Bash(npm run test:*),Bash(npm run build:*),Bash(npm run lint:*),Bash(python3 test_*),Bash(python test_*),Bash(node --test:*),Bash(go test:*),Bash(cargo test:*),Bash(cargo build:*),Bash(python3 tools/tunnel.py:*),Bash(python tools/tunnel.py:*),Bash(tools/tunnel.py:*)" \
         routed_claude --permission-mode acceptEdits
     elif [ -n "${ITHACA_TASK_MODEL:-}" ]; then claude --model "$ITHACA_TASK_MODEL"
     else claude; fi ;;
