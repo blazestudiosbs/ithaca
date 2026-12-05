@@ -6,6 +6,7 @@
 #    (added to your own lists, never replacing them)
 #  - the /local command, which hands small jobs to your free home model
 #  - abtop's rate-limit hook, if you don't have a status line of your own
+#  - auto-compact on (a global Claude Code setting: every project, existing and new, compacts itself when full)
 #  - the read-only home_status tool (MCP), when a status feed is set up
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"   # where Claude Code installs itself
@@ -30,6 +31,10 @@ jq '
   | union("deny"; ["Bash(sudo:*)", "Bash(git push --force:*)", "Bash(git push -f:*)",
       "Read(**/.env)", "Read(**/.env.local)", "Read(**/*.pem)", "Read(/etc/ithaca/**)"])
 ' "$f" > "$tmp" && mv "$tmp" "$f"
+# Auto-compact: one global switch in ~/.claude.json, so it covers every project, current and new.
+c="$HOME/.claude.json"
+[ -s "$c" ] || echo '{}' > "$c"
+tmp="$(mktemp)"; jq '.autoCompactEnabled = true' "$c" > "$tmp" && [ -s "$tmp" ] && mv "$tmp" "$c" || rm -f "$tmp"
 # Install /local, or update a copy from before the rename (it called ad-local).
 if [ ! -f "$HOME/.claude/commands/local.md" ] || grep -q 'ad-local' "$HOME/.claude/commands/local.md"; then
   cp /opt/ithaca/config/claude/local.md "$HOME/.claude/commands/local.md"

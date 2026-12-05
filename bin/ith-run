@@ -36,6 +36,11 @@ routed_claude() {
     [ -e "$HOME/.claude/$item" ] && [ ! -e "$cfg/$item" ] && ln -s "$HOME/.claude/$item" "$cfg/$item"
   done
   [ -s "$cfg/.claude.json" ] || echo '{"hasCompletedOnboarding": true}' > "$cfg/.claude.json"
+  # Long conversations compact themselves here too (global, so every project).
+  if command -v jq >/dev/null; then
+    local ac; ac="$(mktemp)"
+    jq '.autoCompactEnabled = true' "$cfg/.claude.json" > "$ac" 2>/dev/null && [ -s "$ac" ] && mv "$ac" "$cfg/.claude.json" || rm -f "$ac"
+  fi
   # Folders you already trust in Claude are trusted here too (only that flag is copied).
   if [ -s "$HOME/.claude.json" ] && command -v jq >/dev/null; then
     local tmp; tmp="$(mktemp)"
