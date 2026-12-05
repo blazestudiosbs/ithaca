@@ -90,9 +90,12 @@ def board() -> list[dict]:
         state = "asking" if dialog or TRUST_ASK in screen else ith_prompt.agent_state(key)
         if state == "waiting" and at_input(screen):
             state = "idle"   # Claude's one-minute idle notice, not something to answer
-        rows.append({"project": proj, "task": task if group == "task" else "", "state": state,
+        row = {"project": proj, "task": task if group == "task" else "", "state": state,
                      "question": (dialog or {}).get("question", "")[:300] or ("Asking whether to trust this folder." if TRUST_ASK in screen else ""),
-                     "turn": _stamp(key, "turn"), "started": _stamp(key, "started")})
+                     "turn": _stamp(key, "turn"), "started": _stamp(key, "started")}
+        if row["task"] and TASK_ID.match(task):
+            row["changed"] = task_has_changes(proj, task)
+        rows.append(row)
     return rows
 
 
@@ -202,6 +205,20 @@ def task_start(request: dict, project: str) -> int:
     return done(True, f"Started in its own copy of {project}.", folder=folder)
 
 
+SKIP = (":!**/__pycache__/**", ":!**/*.pyc", ":!**/.pytest_cache/**", ":!**/node_modules/**")
+
+
+def task_has_changes(project: str, task: str) -> bool:
+    """Whether a task's copy has anything to merge: edits not yet committed, or commits the project lacks."""
+    main, folder = os.path.join(PROJECTS, project), os.path.join(PROJECTS, ".ithaca-worktrees", project, f"task-{task}")
+    if not os.path.isdir(folder):
+        return False
+    if git(folder, "status", "--porcelain", "--", ".", *SKIP).stdout.strip():
+        return True
+    ahead = git(main, "rev-list", "--count", f"HEAD..ithaca/task-{task}").stdout.strip()
+    return ahead.isdigit() and int(ahead) > 0
+
+
 def task_changes(folder: str, main_branch: str, branch: str) -> tuple[int, bool]:
     ahead = git(folder, "rev-list", "--count", f"{main_branch}..{branch}").stdout.strip()
     return (int(ahead) if ahead.isdigit() else 0), bool(git(folder, "status", "--porcelain").stdout.strip())
@@ -226,7 +243,7 @@ def task_finish(request: dict, project: str, merge: bool) -> int:
         if git(main, "status", "--porcelain", "--untracked-files=no").stdout.strip():
             return done(False, f"{project} has uncommitted changes of its own. Commit or stash them first.")
         if git(folder, "status", "--porcelain").stdout.strip():
-            git(folder, "add", "-A", "--", ".", ":!**/__pycache__/**", ":!**/*.pyc", ":!**/.pytest_cache/**", ":!**/node_modules/**")
+            git(folder, "add", "-A", "--", ".", *SKIP)
             who = [] if git(main, "config", "user.email").stdout.strip() else ["-c", "user.name=Ithaca task", "-c", "user.email=ithaca@localhost"]
             if git(folder, *who, "commit", "-q", "-m", f"Coding task {task}").returncode != 0:
                 return done(False, "Couldn't save the task's changes as a commit.")
