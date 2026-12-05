@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Tells Command Center what Claude is waiting for, so it can be read out on your phone and answered by voice.
+
+  ith-voice waiting  <pane> <project> [payload-file]   Claude shows a dialog or waits for you
+  ith-voice finished <pane> <project> [payload-file]   a turn ended: send Claude's closing message
+  ith-voice question <pane> <project> payload-file      Claude asks a multiple-choice question (AskUserQuestion)
+  ith-voice resolved <pane> <project>                  you answered on screen (or by voice): close the item
+
+Called in the background by ith-hook; never blocks Claude. Needs ITHACA_EVENTS_URL (Command Center's
+/api/link/ithaca/events) and the token in /etc/ithaca/events_token; without them it does nothing. The token
+is sent in a header, never on a command line, and never printed. Answers come back through ith-answer.
+"""
+import json
+import os
+import socket
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ith_prompt  # noqa: E402
+
+TOKEN_FILE = os.environ.get("ITHACA_EVENTS_TOKEN_FILE", "/etc/ithaca/events_token")
+MAX_TEXT = 1500
+
+
+def env_from_file() -> None:
+    # SSH sessions and hooks start without the container's settings; ith-lib reads the same file.
+    try:
+        with open("/run/ithaca/env", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("export ") and "=" in line:
+                    key, value = line[7:].strip().split("=", 1)
+                    os.environ.setdefault(key, value.strip("'\""))
+    except OSError:
+        pass
+
+
+def post(event: dict) -> None:
+    url = os.environ.get("ITHACA_EVENTS_URL", "").strip()
+    try:
+        token = open(TOKEN_FILE, encoding="utf-8").read().strip()
+    except OSError:
+        return
+    if not url.startswith(("http://", "https://")) or not token:
+        return
+    event["host"] = os.environ.get("ITHACA_HOSTNAME_LABEL") or socket.gethostname()
+    request = urllib.request.Request(url, data=json.dumps(event).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    try:
+        urllib.request.urlopen(request, timeout=10).read()
+    except Exception:  # noqa: BLE001 - Command Center being down must never bother Claude
+        pass
+
+
+def payload(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def last_assistant_text(data: dict) -> str:
+    text = data.get("last_assistant_message")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    path = data.get("transcript_path") or ""
+    if not path or not os.path.isfile(path):
+        return ""
+    found = ""
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("type") != "assistant":
+                continue
+            content = (entry.get("message") or {}).get("content")
+            parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"] \
+                if isinstance(content, list) else [content] if isinstance(content, str) else []
+            joined = "\n".join(p for p in parts if p).strip()
+            if joined:
+                found = joined
+    return found
+
+
+def main(argv) -> int:
+    env_from_file()
+    if len(argv) < 3:
+        return 0
+    kind, pane, project = argv[0], argv[1], argv[2]
+    data = payload(argv[3]) if len(argv) > 3 else {}
+    if not ith_prompt.PANE.match(pane):
+        return 0
+    base = {"agent": "claude", "pane": pane, "project": project}
+    if kind == "resolved":
+        marker = ith_prompt.read_marker(pane)
+        if marker:
+            try:
+                os.remove(ith_prompt.marker_path(pane))
+            except OSError:
+                pass
+            post({**base, "kind": "resolved", "fingerprint": marker.get("fingerprint", "")})
+        return 0
+    if kind == "question":
+        questions = []
+        for q in ((data.get("tool_input") or {}).get("questions") or [])[:4]:
+            if not isinstance(q, dict):
+                continue
+            options = [{"label": str(o.get("label", ""))[:120], "description": str(o.get("description", ""))[:300]}
+                       for o in (q.get("options") or [])[:6] if isinstance(o, dict) and o.get("label")]
+            if options:
+                questions.append({"question": str(q.get("question", ""))[:300], "header": str(q.get("header", ""))[:40],
+                                  "multi": bool(q.get("multiSelect")), "options": options})
+        if not questions:
+            return 0
+        event = {**base, "kind": "question", "question": questions[0]["question"], "detail": [], "options": [],
+                 "questions": questions, "fingerprint": ith_prompt.fingerprint({"question": json.dumps(questions)})}
+        ith_prompt.write_marker(pane, {"fingerprint": event["fingerprint"], "kind": "question", "at": int(time.time()),
+                                       "questions": questions})
+        post(event)
+        return 0
+    if kind == "waiting":
+        marker = ith_prompt.read_marker(pane)
+        if marker and marker.get("kind") == "question" and time.time() - marker.get("at", 0) < 3600:
+            return 0   # already sent, with the question in full
+        if "waiting for your input" in message.lower():
+            return 0   # the idle reminder after a turn: the "finished" event already covers it
+        time.sleep(0.6)   # let the dialog finish drawing
+        dialog = ith_prompt.parse(ith_prompt.capture(pane))
+        if dialog:
+            labels = [o["label"].lower() for o in dialog["options"]]
+            is_permission = labels[0].startswith("yes") and any(label.startswith("no") for label in labels)
+            event = {**base, "kind": "permission" if is_permission else "choice", "question": dialog["question"],
+                     "detail": dialog["detail"], "options": dialog["options"],
+                     "fingerprint": ith_prompt.fingerprint(dialog)}
+        elif "permission" in message.lower():
+            event = {**base, "kind": "unreadable", "question": message[:300], "detail": [], "options": [],
+                     "fingerprint": ith_prompt.fingerprint({"question": message})}
+        else:
+            event = {**base, "kind": "input", "question": message[:300] or "Claude is waiting for you.", "detail": [],
+                     "options": [], "fingerprint": ith_prompt.fingerprint({"question": message, "detail": [str(time.time())]})}
+    elif kind == "finished":
+        text = last_assistant_text(data)[-MAX_TEXT:]
+        event = {**base, "kind": "finished", "question": text or "Claude finished its turn.", "detail": [], "options": [],
+                 "fingerprint": ith_prompt.fingerprint({"question": text, "detail": [str(data.get("session_id", "")), str(time.time())]})}
+    else:
+        return 0
+    ith_prompt.write_marker(pane, {"fingerprint": event["fingerprint"], "kind": event["kind"], "at": int(time.time())})
+    post(event)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

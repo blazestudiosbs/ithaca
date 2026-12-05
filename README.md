@@ -108,6 +108,19 @@ Optional:
   on the same machine, use `http://host.docker.internal:<port>/...`; if the host's firewall blocks containers,
   allow just this one: `sudo ufw allow in on ithaca0 to any port <port> proto tcp`.
 
+- **Answer by voice**: with a dashboard that speaks (Command Center's Hands-free page), Claude's questions and
+  permission prompts, and turns that took a while, are read out on your phone, and you answer out loud. Set
+  `ITHACA_EVENTS_URL` to its events address and put its token in `data/etc/events_token`; `bin/ith-voice` sends
+  what's on screen. Answers come back over SSH with a key whose `authorized_keys` line can run only
+  `bin/ith-answer`:
+  `restrict,command="/opt/ithaca/bin/ith-answer" ssh-ed25519 AAAA... command-center-voice`.
+  `ith-answer` acts only if that Claude window still shows exactly the question you were asked, and never picks
+  options that change Claude's permissions for good ("don't ask again").
+- **Host jobs** (`ith-host`): the container has no Docker, so a few named jobs run on the host instead:
+  `ith-host status`, `merge-cc-worktree`, `deploy-command-center`, `build-vera-app`, `train-wakeword` (also nightly at 03:30), `command-center-logs`, `setup-ithaca-voice` and `deploy-ithaca`. Command Center (not Ithaca's sessions) also queues `infra-look` (Claude on the host, read-only, works out a problem and proposes a fix) and `infra-fix` (carries out a plan only if Command Center recorded the owner's spoken yes for exactly that plan in its own config folder). Training and the infra jobs run in the background with their own locks, so they don't hold up a deploy.
+  Install the runner once, on the host: `cd host-runner && sudo ./install.sh`. A request names a job and
+  nothing else; where each project lives is read from its running container. Jobs run as your user, not root.
+
 To reach it from other devices, set `ITHACA_BIND` to a private address, for example your
 [Tailscale](https://tailscale.com) IP. Never bind it to a public address.
 
@@ -116,6 +129,9 @@ To reach it from other devices, set `ITHACA_BIND` to a private address, for exam
 - SSH with your keys only: no passwords, no root login.
 - The container sees your projects folder and its own home. It has no Docker socket and no extra privileges;
   `sudo` works inside the container only.
+- The optional host runner (`host-runner/`) accepts only the job names listed above from
+  `<projects>/.ithaca-host/requests`: no commands, paths or arguments. Leave it uninstalled to keep the
+  container with no way at all to start anything on the host.
 - Each tool the image downloads is pinned to a release and checked against its published SHA-256.
 
 ## Credits

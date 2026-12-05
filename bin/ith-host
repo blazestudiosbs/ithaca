@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""ith-host: ask the host to do one job Ithaca can't do itself (it has no Docker on purpose).
+
+  ith-host status                  containers, and what each is deployed from
+  ith-host merge-cc-worktree       commit the cc-ariadne worktree and merge it into the deployed branch (no push)
+  ith-host deploy-command-center   rebuild and restart Command Center
+  ith-host build-vera-app          build the Vera phone app and publish it for download
+  ith-host train-wakeword          retrain the 'Vera' wake word (also runs nightly at 03:30)
+  ith-host command-center-logs     Command Center's last 200 log lines
+  ith-host setup-ithaca-voice      link Ithaca to Hands-free (one-time)
+  ith-host deploy-ithaca           rebuild Ithaca itself (ends every session in it, this one included)
+
+The job runs on the host through host-runner/ (installed once with: sudo host-runner/install.sh on the
+host). This only drops a request naming the job and prints its log as it runs.
+"""
+import json
+import os
+import secrets
+import sys
+import time
+from pathlib import Path
+
+JOBS = ["status", "merge-cc-worktree", "build-vera-app", "train-wakeword", "deploy-command-center", "command-center-logs", "setup-ithaca-voice", "deploy-ithaca"]
+ROOT = Path(os.environ.get("ITHACA_HOST_DIR", Path.home() / "projects" / ".ithaca-host"))
+PICKUP_SECONDS = 20
+TIMEOUT_SECONDS = 2 * 3600
+
+
+def main(argv) -> int:
+    if len(argv) != 2 or argv[1] not in JOBS:
+        print(__doc__.strip())
+        return 2
+    job = argv[1]
+    if not (ROOT / "requests").is_dir():
+        print(f"The host runner isn't installed ({ROOT}/requests is missing).\n"
+              "On the host, once:  cd ~/projects/ithaca/host-runner && sudo ./install.sh", file=sys.stderr)
+        return 1
+    request_id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
+    tmp = ROOT / "requests" / f".{request_id}.tmp"
+    tmp.write_text(json.dumps({"id": request_id, "job": job}))
+    tmp.rename(ROOT / "requests" / f"{request_id}.json")    # the runner only ever sees a complete file
+    if job == "deploy-ithaca":
+        print("Ithaca is being rebuilt; this session will end when it restarts. Reconnect in a minute or two.")
+
+    log_path, result_path = ROOT / "results" / f"{request_id}.log", ROOT / "results" / f"{request_id}.json"
+    start, shown = time.time(), 0
+    while True:
+        if log_path.exists():
+            text = log_path.read_text(errors="replace")
+            if len(text) > shown:
+                sys.stdout.write(text[shown:])
+                sys.stdout.flush()
+                shown = len(text)
+        if result_path.exists():
+            try:
+                result = json.loads(result_path.read_text())
+            except ValueError:
+                result = {}
+            if result.get("status") in {"done", "failed", "refused"}:
+                if log_path.exists():
+                    sys.stdout.write(log_path.read_text(errors="replace")[shown:])
+                return 0 if result["status"] == "done" else 1
+        elif time.time() - start > PICKUP_SECONDS and (ROOT / "requests" / f"{request_id}.json").exists():
+            (ROOT / "requests" / f"{request_id}.json").unlink(missing_ok=True)
+            print("Nothing picked the request up, so it was withdrawn. Is the host runner installed and running?\n"
+                  "On the host:  systemctl status ithaca-host-runner.path   (install: sudo ~/projects/ithaca/host-runner/install.sh)",
+                  file=sys.stderr)
+            return 1
+        if time.time() - start > TIMEOUT_SECONDS:
+            print(f"Still running after two hours; its log is {log_path}.", file=sys.stderr)
+            return 1
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

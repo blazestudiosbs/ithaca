@@ -26,6 +26,10 @@ services:
       ITHACA_PING_AFTER: ${ITHACA_PING_AFTER:-120}
       # Optional status feed from your own dashboard (read-only); its token goes in data/etc/status_token.
       ITHACA_STATUS_URL: ${ITHACA_STATUS_URL:-}
+      # Optional: voice answers from your phone through Command Center (see README, "Answer by voice").
+      # Its token goes in data/etc/events_token.
+      ITHACA_EVENTS_URL: ${ITHACA_EVENTS_URL:-}
+      ITHACA_VOICE_AFTER: ${ITHACA_VOICE_AFTER:-30}
     volumes:
       - ${ITHACA_DATA:-./data}/home:/home/${ITHACA_USER:-dev}
       - ${ITHACA_PROJECTS:-./data/projects}:/home/${ITHACA_USER:-dev}/projects

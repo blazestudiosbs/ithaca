@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Ithaca's host runner: does a short, fixed list of jobs on the host for Ithaca sessions.
+
+Ithaca has no Docker socket on purpose. When a session needs a container rebuilt, it drops a request
+file into <projects>/.ithaca-host/requests/ (see bin/ith-host); systemd starts this runner, which does
+the job and writes what happened to <projects>/.ithaca-host/results/.
+
+A request names one job from JOBS below and nothing else: no commands, paths or arguments come from
+the request, so writing to the folder can only ever start one of these jobs. Where each project lives
+is read from its running container's compose labels, not from the request. The infra jobs also carry a
+`ref` (an id, checked like the request id) naming a task Command Center wrote into its own config folder,
+which Ithaca's sessions can't write to: a fix runs only if Command Center has recorded the owner's yes there.
+
+Long jobs (training, Claude on infrastructure) run in the background with their own lock, so a three-hour
+training run doesn't hold up a deploy.
+
+Runs as the user who installed it (who must be in the docker group), never as root.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(os.environ.get("ITHACA_HOST_DIR", "")).expanduser()
+REQUESTS = ROOT / "requests"
+RESULTS = ROOT / "results"
+LOCK = ROOT / "runner.lock"
+BACKGROUND = {"train-wakeword": "train.lock", "infra-look": "infra.lock", "infra-fix": "infra.lock"}
+MAX_AGE = 15 * 60          # a request nobody picked up for 15 minutes is stale: dropped, not run
+KEEP_RESULTS = 40
+ID = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+CC = os.environ.get("ITHACA_HOST_CC_CONTAINER", "command-center")
+CC_UI = os.environ.get("ITHACA_HOST_CC_UI_CONTAINER", "command-center-ui")
+ITHACA = os.environ.get("ITHACA_HOST_ITHACA_CONTAINER", "ithaca")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class Job:
+    def __init__(self, request_id: str, name: str, ref: str = ""):
+        self.id, self.name, self.ref = request_id, name, ref
+        self.log_path = RESULTS / f"{request_id}.log"
+        self.result_path = RESULTS / f"{request_id}.json"
+        self.log_path.write_text("")
+        self.state = {"id": request_id, "job": name, "status": "running", "started": now()}
+        self.save()
+
+    def save(self):
+        tmp = self.result_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, indent=2))
+        tmp.replace(self.result_path)
+
+    def say(self, text: str):
+        with self.log_path.open("a") as log:
+            log.write(text.rstrip("\n") + "\n")
+
+    def run(self, args, cwd=None, timeout=3600, check=True, input_text=None) -> str:
+        self.say("$ " + " ".join(args))
+        proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if input_text is not None:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+        output = []
+        deadline = time.time() + timeout
+        for line in proc.stdout:
+            output.append(line)
+            self.say(line)
+            if time.time() > deadline:
+                proc.kill()
+                raise RuntimeError(f"{args[0]} took longer than {timeout // 60} minutes and was stopped.")
+        code = proc.wait()
+        if check and code != 0:
+            raise RuntimeError(f"{' '.join(args[:3])} failed (exit {code}).")
+        return "".join(output)
+
+    def finish(self, status: str, summary: str):
+        self.state.update(status=status, finished=now(), summary=summary)
+        self.save()
+        self.say(f"== {status}: {summary}")
+
+
+def label(container: str, key: str) -> str:
+    out = subprocess.run(["docker", "inspect", "-f", "{{ index .Config.Labels \"" + key + "\" }}", container],
+                         capture_output=True, text=True, timeout=30)
+    value = out.stdout.strip()
+    return "" if out.returncode or value == "<no value>" else value
+
+
+def compose_dir(container: str) -> Path:
+    folder = label(container, "com.docker.compose.project.working_dir")
+    if not folder or not Path(folder).is_dir():
+        raise RuntimeError(f"Can't tell where {container} is deployed from (is it running, and started with docker compose?).")
+    return Path(folder)
+
+
+def compose(job: Job, container: str, *args, timeout=3600) -> str:
+    folder = compose_dir(container)
+    project = label(container, "com.docker.compose.project")
+    files = label(container, "com.docker.compose.project.config_files")
+    command = ["docker", "compose", "-p", project]
+    for name in filter(None, files.split(",")):
+        command += ["-f", name]
+    return job.run(command + list(args), cwd=folder, timeout=timeout)
+
+
+def git_summary(job: Job, folder: Path):
+    if not (folder / ".git").exists():
+        job.say(f"{folder}: not a git checkout")
+        return
+    job.run(["git", "-C", str(folder), "status", "-sb", "--untracked-files=no"], check=False)
+    job.run(["git", "-C", str(folder), "log", "--oneline", "-3"], check=False)
+
+
+def wait_healthy(job: Job, url: str, seconds: int = 120) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if subprocess.run(["curl", "-fsS", "-o", "/dev/null", "--max-time", "5", url]).returncode == 0:
+            job.say(f"{url} answers.")
+            return True
+        time.sleep(3)
+    job.say(f"{url} still doesn't answer after {seconds} seconds.")
+    return False
+
+
+# ----------------------------------------------------------------------------- the jobs
+def status(job: Job) -> str:
+    job.run(["docker", "ps", "--format", "table {{.Names}}\t{{.Status}}\t{{.Image}}"])
+    for container in (CC, ITHACA):
+        try:
+            folder = compose_dir(container)
+        except RuntimeError as exc:
+            job.say(str(exc))
+            continue
+        job.say(f"\n{container} is deployed from {folder}")
+        git_summary(job, folder)
+    return "Status collected."
+
+
+def deploy_command_center(job: Job) -> str:
+    folder = compose_dir(CC)
+    job.say(f"Rebuilding Command Center from {folder}")
+    git_summary(job, folder)
+    compose(job, CC, "up", "-d", "--build", CC, CC_UI)
+    ok = wait_healthy(job, "http://127.0.0.1:3000/") and wait_healthy(job, "http://127.0.0.1:8787/api/auth/google/status", 180)
+    job.run(["docker", "logs", "--tail", "40", CC], check=False)
+    if not ok:
+        raise RuntimeError("Rebuilt, but Command Center isn't answering yet. Its last log lines are above.")
+    return "Command Center rebuilt and answering."
+
+
+def command_center_logs(job: Job) -> str:
+    job.run(["docker", "logs", "--tail", "200", CC], check=False)
+    return "Last 200 log lines."
+
+
+def setup_ithaca_voice(job: Job) -> str:
+    cc_folder, ithaca_folder = compose_dir(CC), compose_dir(ITHACA)
+    script = cc_folder / "scripts" / "setup-ithaca-voice.sh"
+    if not script.is_file():
+        raise RuntimeError(f"{script} isn't there yet: deploy the Hands-free code to {cc_folder} first.")
+    job.run(["bash", str(script), str(ithaca_folder)], cwd=cc_folder, timeout=120)
+    return "Ithaca and Command Center are linked for voice answers. Rebuild both to use it."
+
+
+def deploy_ithaca(job: Job) -> str:
+    folder = compose_dir(ITHACA)
+    job.say(f"Rebuilding Ithaca from {folder}. Sessions inside it restart (tmux windows are lost; files are kept).")
+    git_summary(job, folder)
+    compose(job, ITHACA, "build")
+    compose(job, ITHACA, "up", "-d")
+    return "Ithaca rebuilt and restarted."
+
+
+CC_WORKTREE = os.environ.get("ITHACA_HOST_CC_WORKTREE", "cc-ariadne")
+COMMIT_MESSAGE = """Voice and Hands-free for Command Center
+
+Talk to Vera by voice with local speech-to-text and Piper voices chosen per person (owner Settings,
+family Theme & voice), a microphone and read-aloud in the family Assistant, and the owner's Hands-free
+page: decisions, Big jobs, alerts and Ithaca's coding agents read out and answered by voice.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+"""
+SECRETISH = re.compile(r"(^|/)(\.env(\..*)?|secrets/.*|.*\.(pem|key)|.*_key|id_[a-z0-9]+|.*token.*|.*credentials.*)$", re.I)
+
+
+def merge_cc_worktree(job: Job) -> str:
+    """Commit the worktree's changes on its own branch, then merge that branch into what's deployed."""
+    deploy = compose_dir(CC)
+    listing = job.run(["git", "-C", str(deploy), "worktree", "list", "--porcelain"])
+    paths = [line[9:] for line in listing.splitlines() if line.startswith("worktree ")]
+    tree = next((Path(p) for p in paths if Path(p).name == CC_WORKTREE), None)
+    if not tree:
+        raise RuntimeError(f"No worktree named {CC_WORKTREE} belongs to {deploy}.")
+    git = lambda folder, *args, **kw: job.run(["git", "-C", str(folder), *args], **kw)  # noqa: E731
+    branch = git(tree, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    target = git(deploy, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if branch in {"HEAD", target}:
+        raise RuntimeError(f"{tree} is on {branch}; it needs its own branch to merge from.")
+    git(tree, "add", "-A")
+    staged = [name for name in git(tree, "diff", "--cached", "--name-only").splitlines() if name]
+    risky = [name for name in staged if SECRETISH.search(name)]
+    large = [name for name in staged if (tree / name).is_file() and (tree / name).stat().st_size > 5_000_000]
+    if risky or large:
+        git(tree, "reset", "-q")
+        raise RuntimeError("Not committed; these look like secrets or are too large: " + ", ".join(risky + large))
+    if staged:
+        git(tree, "-c", "user.name=" + (git(deploy, "config", "user.name", check=False).strip() or "Command Center"),
+            "-c", "user.email=" + (git(deploy, "config", "user.email", check=False).strip() or "command-center@localhost"),
+            "commit", "-q", "-F", "-", input_text=COMMIT_MESSAGE)
+    ahead = [line for line in git(deploy, "log", "--oneline", f"{target}..{branch}").splitlines() if line]
+    if not ahead:
+        return f"Nothing to merge: {target} already has everything on {branch}."
+    if len(ahead) > 25:
+        raise RuntimeError(f"{branch} is {len(ahead)} commits ahead of {target}; that's more than this job merges blind. Merge it by hand.")
+    try:
+        git(deploy, "merge", "--no-ff", "--no-edit", branch)
+    except RuntimeError:
+        git(deploy, "merge", "--abort", check=False)
+        raise RuntimeError(f"{branch} doesn't merge cleanly into {target} (or a changed file is in the way); nothing was changed.")
+    return f"Committed on {branch} and merged {len(ahead)} commit(s) into {target}. Nothing was pushed."
+
+
+def build_vera_app(job: Job) -> str:
+    """Build the Vera phone app from the deployed code, signed with the key kept in secrets/vera-app."""
+    deploy = compose_dir(CC)
+    android = deploy / "android"
+    if not (android / "Dockerfile.build").is_file():
+        raise RuntimeError(f"{android} has no Dockerfile.build yet: merge the phone app first.")
+    keys, out = deploy / "secrets" / "vera-app", deploy / "config" / "android"
+    keys.mkdir(parents=True, exist_ok=True)
+    keys.chmod(0o700)
+    out.mkdir(parents=True, exist_ok=True)
+    version = job.run(["git", "-C", str(deploy), "rev-list", "--count", "HEAD"]).strip() or "1"
+    job.run(["docker", "build", "-q", "-t", "vera-app-builder", "-f", str(android / "Dockerfile.build"), str(android)], timeout=3600)
+    job.run(["docker", "run", "--rm", "--network", "bridge",
+             "-v", f"{android}:/src:ro", "-v", f"{out}:/out", "-v", f"{keys}:/keys",
+             "-v", "vera-app-gradle:/root/.gradle",
+             "-e", f"VERA_APP_VERSION_CODE={version}", "-e", f"VERA_APP_VERSION_NAME=1.{version}",
+             "vera-app-builder"], timeout=3600)
+    return f"Vera app version 1.{version} is ready to download from Hands-free."
+
+
+def train_wakeword(job: Job) -> str:
+    """Retrain Vera's wake word from the stored data plus new real clips; publish it only if it scores better."""
+    deploy = compose_dir(CC)
+    code = deploy / "wakeword"
+    if not (code / "Dockerfile").is_file():
+        raise RuntimeError(f"{code} has no Dockerfile yet: merge the wake-word trainer first.")
+    work = ROOT.parent / ".vera-wakeword"
+    if not (work / "data" / "negatives").is_dir():
+        raise RuntimeError(f"{work}/data is missing: the first model is trained from an Ithaca session.")
+    publish = deploy / "config" / "wakeword"
+    for kind in ("wake", "false"):
+        (publish / "clips" / kind).mkdir(parents=True, exist_ok=True)
+    job.run(["docker", "build", "-q", "-t", "vera-wakeword-trainer", str(code)], timeout=3600)
+    # No network: nothing about the owner's voice can leave the machine from here.
+    job.run(["docker", "run", "--rm", "--network", "none", "--cpus", "6",
+             "-e", f"VERA_WORK_OWNER={os.getuid()}:{os.getgid()}",
+             "-v", f"{work}:/work", "-v", f"{publish / 'clips'}:/clips", "-v", f"{publish}:/publish",
+             "vera-wakeword-trainer"], timeout=5 * 3600)
+    try:
+        return json.loads((publish / "last_run.json").read_text()).get("result", "done")
+    except (OSError, ValueError):
+        return "done"
+
+
+# ----------------------------------------------------------------------------- Claude on the infrastructure
+CLAUDE = Path.home() / ".local" / "bin" / "claude"
+READ_ONLY = [
+    "Read", "Grep", "Glob",
+    *[f"Bash({c}:*)" for c in (
+        "docker ps", "docker logs", "docker inspect", "docker stats --no-stream", "docker images",
+        "docker system df", "docker compose ls", "docker compose ps", "docker compose logs", "docker compose config",
+        "docker network ls", "docker network inspect", "docker volume ls",
+        "journalctl", "systemctl status", "systemctl list-units", "systemctl list-timers", "systemctl show",
+        "df", "du", "free", "uptime", "ps", "top -bn1", "ls", "cat", "head", "tail", "grep", "wc", 
+        "stat", "ip addr", "ip route", "ss", "lsblk", "findmnt", "uname", "hostname", "date", "tailscale status")],
+]
+LOOK_PROMPT = """You are investigating a problem on a home server for its owner, at the request of Vera, their assistant.
+You can only READ right now (logs, containers, services, disk, config); nothing may be changed in this step.
+
+The problem:
+{problem}
+
+Dig in until you know what happened and why. Then propose the fix you would make: specific commands or edits,
+in order, as small as solves it. You will only be allowed to carry it out after the owner says yes to it, word
+for word as you write it here, so make it complete and say what could go wrong. Never include secret values
+(tokens, passwords, keys) in what you write.
+
+End your answer with exactly one JSON object on its own, nothing after it:
+{{"what_happened": "<one or two plain spoken sentences>", "cause": "<plain, with how sure you are>",
+"needs_fix": true or false, "fix_plan": "<the steps, plain enough to read aloud>", "risk": "<what could go wrong>"}}"""
+FIX_PROMPT = """The owner listened to your plan and said yes. Carry out exactly this plan, nothing beyond it:
+
+{plan}
+
+If something unexpected comes up that the plan didn't cover, stop and explain instead of improvising. Check that
+the problem is gone. Never print secret values. End with exactly one JSON object on its own:
+{{"done": true or false, "summary": "<two or three plain spoken sentences: what you did and how it is now>"}}"""
+
+
+def infra_dir(job: Job) -> Path:
+    if not ID.match(job.ref or ""):
+        raise RuntimeError("This job needs a task reference from Command Center.")
+    folder = compose_dir(CC) / "config" / "infra" / job.ref
+    if not (folder / "task.json").is_file():
+        raise RuntimeError("Command Center has no task with that reference.")
+    return folder
+
+
+def last_json(text: str) -> dict:
+    start = text.rfind("{")
+    while start != -1:
+        try:
+            return json.loads(text[start:])
+        except ValueError:
+            start = text.rfind("{", 0, start)
+    return {}
+
+
+def run_claude(job: Job, prompt: str, extra: list, timeout: int) -> dict:
+    if not CLAUDE.is_file():
+        raise RuntimeError(f"Claude isn't installed at {CLAUDE}.")
+    out = job.run([str(CLAUDE), "-p", prompt, "--output-format", "json", *extra], cwd=str(Path.home()), timeout=timeout)
+    reply = last_json(out)
+    if not isinstance(reply, dict) or "result" not in reply:
+        raise RuntimeError("Claude's answer couldn't be read.")
+    return {"session_id": reply.get("session_id", ""), "text": reply.get("result") or "", "answer": last_json(reply.get("result") or "")}
+
+
+def write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+
+def infra_look(job: Job) -> str:
+    """Claude, read-only, works out what happened and proposes a fix (written to look.json for Vera to read out)."""
+    folder = infra_dir(job)
+    task = json.loads((folder / "task.json").read_text())
+    reply = run_claude(job, LOOK_PROMPT.format(problem=str(task.get("problem", ""))[:12000]),
+                       ["--allowedTools", *READ_ONLY, "--disallowedTools", "Edit", "Write", "NotebookEdit",
+                        "--max-turns", "40"], timeout=25 * 60)
+    write_json(folder / "look.json", {**reply, "finished": now()})
+    return (reply["answer"].get("what_happened") or "Looked into it.")[:300]
+
+
+def infra_fix(job: Job) -> str:
+    """Carries out the plan the owner approved, word for word, continuing the same Claude conversation."""
+    folder = infra_dir(job)
+    look = json.loads((folder / "look.json").read_text())
+    approved = json.loads((folder / "approved.json").read_text()) if (folder / "approved.json").is_file() else {}
+    plan = str(look.get("answer", {}).get("fix_plan") or "")
+    if not plan or approved.get("plan") != plan:
+        raise RuntimeError("There's no approved plan for this, so nothing was changed.")
+    if (folder / "fix.json").exists():
+        raise RuntimeError("This plan was already carried out.")
+    write_json(folder / "fix.json", {"status": "running", "started": now()})
+    extra = ["--dangerously-skip-permissions", "--max-turns", "80"]
+    if look.get("session_id"):
+        extra += ["--resume", look["session_id"]]
+    try:
+        reply = run_claude(job, FIX_PROMPT.format(plan=plan), extra, timeout=40 * 60)
+    except Exception as exc:
+        write_json(folder / "fix.json", {"status": "failed", "error": str(exc)[:500], "finished": now()})
+        raise
+    write_json(folder / "fix.json", {**reply, "status": "done", "finished": now()})
+    return (reply["answer"].get("summary") or "Done.")[:300]
+
+
+JOBS = {
+    "infra-look": (infra_look, "Claude reads logs and state, works out a problem and proposes a fix (no changes)"),
+    "infra-fix": (infra_fix, "Claude carries out a fix the owner approved by voice"),
+    "train-wakeword": (train_wakeword, "Retrain the 'Vera' wake word (nightly); publish it only if it's better"),
+    "build-vera-app": (build_vera_app, "Build the Vera phone app and publish it for download"),
+    "merge-cc-worktree": (merge_cc_worktree, "Commit the cc-ariadne worktree and merge it into the deployed branch (no push)"),
+    "status": (status, "Show containers and what each is deployed from"),
+    "deploy-command-center": (deploy_command_center, "Rebuild and restart Command Center (backend and UI)"),
+    "command-center-logs": (command_center_logs, "Show Command Center's last 200 log lines"),
+    "setup-ithaca-voice": (setup_ithaca_voice, "Link Ithaca to Hands-free (one-time; keeps existing keys)"),
+    "deploy-ithaca": (deploy_ithaca, "Rebuild and restart Ithaca itself (ends the sessions inside it)"),
+}
+
+
+# ----------------------------------------------------------------------------- the queue
+def prune():
+    results = sorted(RESULTS.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    for old in results[:-KEEP_RESULTS]:
+        old.unlink(missing_ok=True)
+        old.with_suffix(".log").unlink(missing_ok=True)
+
+
+def take_requests():
+    for path in sorted(REQUESTS.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        try:
+            age = time.time() - path.stat().st_mtime
+            request = json.loads(path.read_text()[:2000])
+        except (OSError, ValueError):
+            request, age = {}, 0
+        path.unlink(missing_ok=True)
+        yield request if isinstance(request, dict) else {}, age
+
+
+def run_job(job: Job) -> None:
+    try:
+        job.finish("done", JOBS[job.name][0](job))
+    except Exception as exc:  # noqa: BLE001 - reported to the session, never swallowed
+        job.finish("failed", str(exc))
+
+
+def run_background(request_id: str, name: str, ref: str) -> int:
+    """One long job, holding its own lock: a second training waits for the first instead of running beside it."""
+    import fcntl
+    if not ID.match(request_id) or name not in BACKGROUND or (ref and not ID.match(ref)):
+        return 2
+    job = Job(request_id, name, ref)
+    with (ROOT / BACKGROUND[name]).open("w") as lock:
+        job.say("Waiting for the previous one to finish…")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run_job(job)
+    return 0
+
+
+def main() -> int:
+    if not ROOT.is_absolute() or not REQUESTS.is_dir():
+        print("ITHACA_HOST_DIR must point at the shared folder (see install.sh).", file=sys.stderr)
+        return 2
+    RESULTS.mkdir(exist_ok=True)
+    import fcntl
+    with LOCK.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)        # one job at a time
+        for request, age in take_requests():
+            request_id, name = str(request.get("id", "")), str(request.get("job", ""))
+            if not ID.match(request_id):
+                continue
+            if name not in JOBS:
+                Job(request_id, name).finish("refused", f"Unknown job. Known jobs: {', '.join(JOBS)}.")
+                continue
+            ref = str(request.get("ref", ""))
+            if age > MAX_AGE:
+                Job(request_id, name).finish("refused", "The request waited too long, so it wasn't run. Ask again.")
+                continue
+            if name in BACKGROUND:   # its own process and lock; this runner moves on (KillMode=process keeps it)
+                subprocess.Popen([sys.executable, os.path.abspath(__file__), "--run", request_id, name, ref],
+                                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                continue
+            run_job(Job(request_id, name, ref))
+        prune()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--run":
+        sys.exit(run_background(*sys.argv[2:5]))
+    sys.exit(main())
