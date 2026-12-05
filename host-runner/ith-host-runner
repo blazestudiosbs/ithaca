@@ -44,8 +44,9 @@ def now() -> str:
 
 
 class Job:
-    def __init__(self, request_id: str, name: str, ref: str = ""):
+    def __init__(self, request_id: str, name: str, ref: str = "", pane: str = ""):
         self.id, self.name, self.ref = request_id, name, ref
+        self.pane = pane if re.fullmatch(r"%\d+", pane or "") else ""   # the Ithaca window that asked
         self.log_path = RESULTS / f"{request_id}.log"
         self.result_path = RESULTS / f"{request_id}.json"
         self.log_path.write_text("")
@@ -170,7 +171,28 @@ def setup_ithaca_voice(job: Job) -> str:
     return "Ithaca and Command Center are linked for voice answers. Rebuild both to use it."
 
 
+def busy_in_ithaca(job: Job) -> list[str]:
+    """Command Center's self-check (scripts/busy_check.py), leaving out the window that asked for the deploy.
+    Can't find or run it = not busy: a missing check mustn't stop Ithaca being fixed."""
+    try:
+        check = compose_dir(CC) / "scripts" / "busy_check.py"
+    except RuntimeError:
+        return []
+    if not check.is_file():
+        return []
+    args = [sys.executable, str(check), "--scope", "ithaca", "--json"] + (["--except-pane", job.pane] if job.pane else [])
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        return list(json.loads(out.stdout).get("reasons") or [])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
 def deploy_ithaca(job: Job) -> str:
+    busy = busy_in_ithaca(job)
+    if busy:
+        raise RuntimeError("Not rebuilding Ithaca yet: restarting it now would cut this off:\n- " + "\n- ".join(busy)
+                           + "\nAsk again when it's finished.")
     folder = compose_dir(ITHACA)
     job.say(f"Rebuilding Ithaca from {folder}. Sessions inside it restart (tmux windows are lost; files are kept).")
     git_summary(job, folder)
@@ -453,7 +475,7 @@ def main() -> int:
                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
                 continue
-            run_job(Job(request_id, name, ref))
+            run_job(Job(request_id, name, ref, str(request.get("pane", ""))))
         prune()
     return 0
 

@@ -15,6 +15,7 @@ host). This only drops a request naming the job and prints its log as it runs.
 """
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -37,10 +38,13 @@ def main(argv) -> int:
         return 1
     request_id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
     tmp = ROOT / "requests" / f".{request_id}.tmp"
-    tmp.write_text(json.dumps({"id": request_id, "job": job}))
+    # The window asking, so a deploy's self-check doesn't count this session's own work as a reason to wait.
+    pane = os.environ.get("TMUX_PANE", "")
+    tmp.write_text(json.dumps({"id": request_id, "job": job, **({"pane": pane} if re.fullmatch(r"%\d+", pane) else {})}))
     tmp.rename(ROOT / "requests" / f"{request_id}.json")    # the runner only ever sees a complete file
     if job == "deploy-ithaca":
-        print("Ithaca is being rebuilt; this session will end when it restarts. Reconnect in a minute or two.")
+        print("Ithaca rebuilds only if nothing else is working in it (other Claude windows, tasks, handed-over jobs);\n"
+              "if it goes ahead, this session ends when it restarts. Reconnect in a minute or two.")
 
     log_path, result_path = ROOT / "results" / f"{request_id}.log", ROOT / "results" / f"{request_id}.json"
     start, shown = time.time(), 0
