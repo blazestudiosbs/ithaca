@@ -237,7 +237,8 @@ def task_finish(request: dict, project: str, merge: bool) -> int:
     if merge and not os.path.isdir(folder):
         return done(False, "Its copy of the project is gone, so there's nothing to merge.")
     if merge:
-        if ith_prompt.agent_state(f"{project}~task-{task}") == "working":
+        # Only a live window can be working: a state left from before a restart (the window is gone) isn't.
+        if win and ith_prompt.agent_state(f"{project}~task-{task}") == "working":
             return done(False, "Claude is still working on it.")
         target = git(main, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
         if not target:
