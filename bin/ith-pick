@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The project picker (Alt+P): every folder in your projects folder, with its branch, uncommitted changes,
 # what's running there and when it was last worked on. Type to filter.
-#   Enter   open in Claude (local-first: your home models, the real Claude only when needed)
-#   Ctrl+S  show it in Sidecar
+#   Enter   open in the tab you came from (Claude unless you came from Local AI)
+#   Ctrl+L  open in Local AI       Ctrl+O  open in Claude       Ctrl+S  show it in Sidecar
 set -uo pipefail
 . /opt/ithaca/bin/ith-lib
 ith_load_theme
-default=claude
+default="${1:-claude}"; case "$default" in claude|local) ;; *) default=claude ;; esac
 
 declare -A running
 while IFS='|' read -r _ group proj _ _; do
@@ -32,12 +32,12 @@ list() {
 }
 
 out="$(list | fzf --ansi --delimiter='\t' --with-nth=2 --no-sort --reverse --border=none \
-  --header="Enter: open in Claude · Ctrl+S: Sidecar · Esc: close" \
-  --prompt='project › ' --expect=ctrl-s \
+  --header="Enter: open in $([ "$default" = local ] && echo 'Local AI' || echo Claude) · Ctrl+O: Claude · Ctrl+L: Local AI · Ctrl+S: Sidecar · Esc: close" \
+  --prompt='project › ' --expect=ctrl-l,ctrl-o,ctrl-s \
   --color="bg:$ITH_BG,bg+:$ITH_SEL,fg:$ITH_TEXT,fg+:$ITH_ACCENT2,hl:$ITH_CYAN,hl+:$ITH_CYAN,header:$ITH_DIM,prompt:$ITH_ACCENT2,pointer:$ITH_ACCENT,info:$ITH_DIM,border:$ITH_LINE")" || exit 0
 key="$(head -1 <<<"$out")"; proj="$(sed -n 2p <<<"$out" | cut -f1)"
 [ -n "$proj" ] || exit 0
 case "$key" in
-  ctrl-s) target=sidecar ;; *) target="$default" ;;
+  ctrl-l) target=local ;; ctrl-o) target=claude ;; ctrl-s) target=sidecar ;; *) target="$default" ;;
 esac
 exec /opt/ithaca/bin/ith-go open "$target" "$proj"

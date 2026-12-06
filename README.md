@@ -28,10 +28,11 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
 | Tab | What it is |
 | --- | --- |
 | **1 Claude** | [Claude Code](https://docs.claude.com/en/docs/claude-code), one conversation per project. Its own hooks report whether it's working, waiting for you or idle. With your own models set up it's **local-first**: see below. |
-| **2 Sidecar** | [Sidecar](https://github.com/marcus/sidecar): git diffs, files and conversations for the project you're in. It follows the project you're working on. |
-| **3 Agents** | [abtop](https://github.com/graykode/abtop): every agent with its tokens, context, processes and ports. Enter jumps to one. |
-| **4 Shell** | zsh with a two-line [Starship](https://starship.rs) prompt, fzf, zoxide, eza, bat, [lazygit](https://github.com/jesseduffield/lazygit) and btop. |
-| **5 Ask** | A general-purpose assistant for any question, free on your home models (it knows the status feed's facts). `/claude <question>` hands a harder one to Claude Code, which can search the web but can't run commands or change files from there. `/new` starts a fresh conversation. |
+| **2 Local AI** | [OpenCode](https://github.com/anomalyco/opencode) on your own [Ollama](https://ollama.com) models only, so it's free and private and never reaches Claude. If the machine running them is asleep, the tab waits and says so. |
+| **3 Sidecar** | [Sidecar](https://github.com/marcus/sidecar): git diffs, files and conversations for the project you're in. It follows the project you're working on. |
+| **4 Agents** | [abtop](https://github.com/graykode/abtop): every agent with its tokens, context, processes and ports. Enter jumps to one. |
+| **5 Shell** | zsh with a two-line [Starship](https://starship.rs) prompt, fzf, zoxide, eza, bat, [lazygit](https://github.com/jesseduffield/lazygit) and btop. |
+| **6 Ask** | A general-purpose assistant for any question, free on your home models (it knows the status feed's facts). `/claude <question>` hands a harder one to Claude Code, which can search the web but can't run commands or change files from there. `/new` starts a fresh conversation. |
 
 - **Local-first Claude**: with `ITHACA_OLLAMA_URL` set, the Claude tab keeps Claude Code's whole screen but its
   model calls go to `ith-router` on the same machine, which answers each one with your home models (the small one
@@ -55,12 +56,12 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
   `ITHACA_MODEL_PICKER` swaps in another picker (`off` = Claude Code's default).
 - **Claude usage**: the top bar shows the 5-hour, weekly and (with `ITHACA_MONTHLY_BUDGET`) monthly limits as one
   bar, a colour each, smaller ones drawn over larger ones; Alt+K → Claude usage has the detail (`ith-usage`).
-- **Projects**: each folder in your projects folder can be open in Claude. The second line of
+- **Projects**: each folder in your projects folder can be open in Claude, Local AI or both. The second line of
   the top bar lists what's open in the current tab, with a dot for working (●), waiting for you (◐) or idle (○).
 - **The robot** in the top-left corner sums it up: ◕‿◕ something's working, ◕?◕ something's waiting for you,
   –‿– all resting. A bigger one greets you in the Shell tab.
 - **Separate copies**: each agent works in its own [git worktree](https://git-scm.com/docs/git-worktree) on its own
-  branch (`ithaca/claude`), so two agents never edit the same files. Alt+K → *Bring this
+  branch (`ithaca/claude`, `ithaca/local`), so two agents never edit the same files. Alt+K → *Bring this
   agent's work into the project* merges it (never over uncommitted work, backing out on conflicts); *Update this
   agent from the project* brings it up to date.
 - **/local in Claude** hands a small, mechanical job to your free local model in a separate copy and gives Claude
@@ -80,8 +81,8 @@ Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's sett
 | Keys | Does |
 | --- | --- |
 | Alt+K | the command palette: type what you want to do |
-| Alt+1 … Alt+5 | tabs (or click / tap them) |
-| Alt+P | project picker. Enter opens in Claude, Ctrl+S in Sidecar |
+| Alt+1 … Alt+6 | tabs (or click / tap them) |
+| Alt+P | project picker. Enter opens in this tab, Ctrl+O in Claude, Ctrl+L in Local AI, Ctrl+S in Sidecar |
 | Alt+← / Alt+→ | previous / next project in this tab (or click a project) |
 | Alt+/ | hide or show the shortcut bar |
 | Ctrl+B then d | leave; everything keeps running |
@@ -120,7 +121,7 @@ connectors come with it.
 
 Optional:
 - **Your own models**: set `ITHACA_OLLAMA_URL` to an Ollama server. The Claude tab then works local-first, and
-  `/local` and Ask use only those models. `ITHACA_MAIN_MODEL` (default `qwen3.5:9b`), `ITHACA_SMALL_MODEL`
+  Local AI, `/local` and Ask use only those models (OpenCode's hosted models are switched off). `ITHACA_MAIN_MODEL` (default `qwen3.5:9b`), `ITHACA_SMALL_MODEL`
   (`qwen2.5-coder:3b`) and `ITHACA_LOCAL_CONTEXT` (`24576`, the main model's `num_ctx`) tune the router.
 - **Slack pings**: put a Slack incoming-webhook URL in `data/etc/slack_webhook`. It's read from that private file
   and never shown or logged.

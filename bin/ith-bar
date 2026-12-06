@@ -38,7 +38,7 @@ if [ "$what" = tabs ]; then
   elif [ "${gstate[claude]}" = working ] || [ "${gstate[local]}" = working ]; then face="◕‿◕"; fi
   out="#[bg=$ITH_ACCENT,fg=$ITH_BG,bold] $face $([ $narrow = 1 ] || echo "$ITH_SESSION ")#[default]"
   n=0
-  for t in claude:Claude sidecar:Sidecar agents:Agents shell:Shell ask:Ask; do
+  for t in claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask; do
     n=$((n + 1)); g="${t%%:*}"; label="${t#*:}"
     mark=""; case "$g" in claude|local) [ "${gstate[$g]}" != idle ] && mark=" $(dot "${gstate[$g]}")";; esac
     [ $narrow = 1 ] && label=""
