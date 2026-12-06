@@ -98,6 +98,22 @@ docker compose up -d --build
 ssh -p 2222 <ITHACA_USER>@localhost
 ```
 
+**The `ithaca` command.** On the machine running the container you don't need SSH: link the launcher onto your
+`PATH` once and type `ithaca`.
+
+```sh
+ln -sf "$PWD/ithaca" ~/.local/bin/ithaca     # or: sudo ln -sf "$PWD/ithaca" /usr/local/bin/ithaca
+ithaca                # open the workspace (starts the container if it isn't running)
+ithaca shell          # a plain shell inside
+ithaca status         # running and healthy? local-only on?
+ithaca local-only on  # never hand a job to Claude (off / status)
+ithaca rebuild        # rebuild from this checkout and restart (asks first: it closes the windows inside)
+ithaca help           # also: up, logs, stop, exec
+```
+
+Set `ITHACA_BUSY_CHECK` to a command that fails while work is running, and `rebuild`/`stop` refuse until it passes.
+The launcher never runs `docker compose down -v`.
+
 The first start installs Claude Code into the workspace's home folder; the Claude tab walks you through signing
 in (paste the code with Cmd+V on a Mac, Ctrl+V in Windows Terminal). Your claude.ai account's plugins, skills and
 connectors come with it.

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+#
+# Ithaca launcher: a host-side wrapper around the container, so you never type the
+# `docker exec` line. Install it once (see README, "The ithaca command") and then:
+#
+#   ithaca              open the workspace (starts the container if it isn't running)
+#   ithaca shell        a plain shell inside, as your user, without the workspace
+#   ithaca status       is the container up and healthy, and is local-only mode on
+#   ithaca local-only [on|off|status]   the never-hand-over-to-Claude switch
+#   ithaca up           (re)create the container from compose.yaml
+#   ithaca rebuild      rebuild the image from this checkout, then up (closes the windows inside)
+#   ithaca logs         follow the container logs
+#   ithaca stop         stop the container (files and settings are kept)
+#   ithaca exec …       run any command inside, as your user
+#
+# Rebuild and stop end the sessions inside, so they ask first (or pass --yes), and run
+# ITHACA_BUSY_CHECK first when it's set: a command that exits non-zero while work is running.
+# It passes COLORTERM=truecolor so themes render 24-bit through tmux and SSH. It never runs
+# `docker compose down -v`: your data folders are never touched by it.
+set -euo pipefail
+
+CONTAINER="${ITHACA_CONTAINER:-ithaca}"
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" && pwd)"
+
+_compose() { (cd "$HERE" && docker compose "$@"); }
+_running() { [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = true ]; }
+_ensure_up() {
+  _running && return 0
+  echo "Starting Ithaca..." >&2
+  docker start "$CONTAINER" >/dev/null 2>&1 || _compose up -d
+}
+_user() { docker exec "$CONTAINER" printenv ITHACA_USER; }
+_in() {
+  local user; user="$(_user)"
+  local tty=(-i); [ -t 0 ] && [ -t 1 ] && tty=(-it)
+  docker exec "${tty[@]}" -u "$user" -w "/home/$user" -e COLORTERM=truecolor -e TERM="${TERM:-xterm-256color}" \
+    -e LANG="${LANG:-C.UTF-8}" "$CONTAINER" "$@"
+}
+# Rebuild and stop close every window inside: check for running work, then ask.
+_confirm() {
+  local what="$1" yes="${2:-}"
+  if [ -n "${ITHACA_BUSY_CHECK:-}" ] && ! sh -c "$ITHACA_BUSY_CHECK"; then
+    echo "Not ${what}: work is running inside Ithaca (see above). Try again when it's finished." >&2
+    exit 1
+  fi
+  [ "$yes" = --yes ] && return 0
+  if [ ! -t 0 ]; then echo "Not ${what} without --yes (no terminal to ask on)." >&2; exit 1; fi
+  read -r -p "This closes the windows inside Ithaca (files are kept). Continue with ${what}? [y/N] " answer
+  case "$answer" in y|Y|yes|YES) ;; *) echo "Cancelled."; exit 0 ;; esac
+}
+
+case "${1:-open}" in
+  open|"")      _ensure_up; _in /opt/ithaca/bin/ith-attach ;;
+  shell)        _ensure_up; _in zsh -l ;;
+  status)
+    if _running; then
+      echo "Ithaca: running ($(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no health check{{end}}' "$CONTAINER"))"
+      _in /opt/ithaca/bin/ith-local-only status
+    else
+      echo "Ithaca: not running (ithaca up starts it)"
+    fi ;;
+  local-only)   shift; _ensure_up; _in /opt/ithaca/bin/ith-local-only "${1:-status}" ;;
+  up)           _compose up -d ;;
+  rebuild)      _confirm "rebuilding" "${2:-}"; _compose build && _compose up -d ;;
+  logs)         _compose logs -f --tail=100 ;;
+  stop)         _confirm "stopping" "${2:-}"; docker stop "$CONTAINER" ;;
+  exec)         shift; [ $# -gt 0 ] || { echo "usage: ithaca exec <command> [args]" >&2; exit 2; }; _ensure_up; _in "$@" ;;
+  -h|--help|help)
+    awk 'NR>2 {if (!/^#/) exit; sub(/^# ?/, ""); print}' "$(readlink -f "${BASH_SOURCE[0]:-$0}")" ;;
+  *)
+    echo "ithaca: unknown command '$1' (try: ithaca help)" >&2
+    exit 2 ;;
+esac
