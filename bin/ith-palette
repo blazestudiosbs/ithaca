@@ -5,6 +5,7 @@ set -uo pipefail
 ith_load_theme
 actions=$(cat <<'LIST'
 Open a project in Claude	ith-pick claude
+Open a project in Local AI	ith-pick local
 Show a project's diffs and files in Sidecar	ith-go tab sidecar
 Watch all agents (abtop)	ith-go tab agents
 Claude usage (5-hour, weekly and monthly limits)	clear; /opt/ithaca/bin/ith-usage; read -rsn1 -p 'Press any key'

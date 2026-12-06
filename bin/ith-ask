@@ -289,7 +289,7 @@ HELP = """Type a question and press Enter. Your conversation carries on until yo
   /new              start a new conversation (the old one is kept)
   /claude <q>       ask Claude instead (your Claude plan; it can search the web)
   /model [name]     show or switch the home model
-  /quit             close this tab (Alt+5 opens it again)"""
+  /quit             close this tab (Alt+6 opens it again)"""
 
 
 def main():
