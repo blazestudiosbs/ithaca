@@ -87,7 +87,14 @@ def pick_model(args: dict, env: dict) -> str | None:
     return choice if MODEL_NAME.match(choice) else None
 
 
+LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ithaca", "local-only")
+
+
 def run_claude(args: dict) -> tuple[str, bool]:
+    if os.path.exists(LOCAL_ONLY_FILE):   # the never-hand-over switch (ith-local-only): checked here too
+        log(why=args.get("why", ""), ok=False, error="local-only mode is on")
+        return ("Local-only mode is on, so Claude isn't used. Carry on with the home model, or tell the person "
+                "the job is beyond it."), True
     claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
     model = pick_model(args, env)

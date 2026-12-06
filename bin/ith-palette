@@ -20,6 +20,7 @@ Change the colour theme	ith-theme pick
 Follow my dashboard's colour theme	ith-theme follow
 Refresh the home models list	ith-help models
 Slack pings on or off	ith-help pings
+Local only: never hand a job to Claude (on or off)	tmux display-message -d 4000 "$(/opt/ithaca/bin/ith-local-only toggle)"
 How do I paste?	ith-help paste
 Open lazygit in this project	tmux new-window -c "$(tmux display -p '#{pane_current_path}')" lazygit
 Watch the server (btop)	tmux new-window btop

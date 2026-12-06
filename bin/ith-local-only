@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The never-hand-over-to-Claude switch.  ith-local-only [on|off|status|toggle]
+# On: the Claude tab and coding tasks use only your home models. ith-router never hands a job to Claude,
+# hand_to_claude refuses, and a tab or task that would otherwise start the real Claude (home models asleep,
+# or Command Center picked Claude for a task) waits for the home models or says why instead.
+# Read on every request, so it takes effect at once, including in conversations already open.
+. /opt/ithaca/bin/ith-lib
+flag="$ITH_CONF/local-only"
+case "${1:-status}" in
+  on) : > "$flag"; echo "Local only: on. Claude won't be used." ;;
+  off) rm -f "$flag"; echo "Local only: off. Jobs may be handed to Claude again when the home models can't do them." ;;
+  toggle) if [ -e "$flag" ]; then exec "$0" off; else exec "$0" on; fi ;;
+  status) if [ -e "$flag" ]; then echo "Local only: on"; else echo "Local only: off"; fi ;;
+  *) echo "usage: ith-local-only [on|off|status|toggle]" >&2; exit 2 ;;
+esac
