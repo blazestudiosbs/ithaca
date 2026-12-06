@@ -41,6 +41,13 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
   stop answering, the home model decides the job is beyond it, or you start a message with `!claude`. Every
   decision is logged in `~/.local/state/ithaca/route.jsonl` (no prompt text). If the home models are asleep when
   the tab opens, it's plain Claude; `ITHACA_ROUTER=off` turns routing off.
+- **Local only** (`ith-local-only on|off|status`, or Alt+K → *Local only*): never hand anything to Claude. While
+  it's on, the router answers everything with the home models: `hand_to_claude` is taken out of the model's tools
+  (and refuses if called anyway), `!claude` gets a note instead, a stuck job stays with the home model, and a
+  conversation too long for it is asked to `/compact`. A Claude tab opened while the home models are asleep waits
+  for them instead of opening plain Claude; a coding task Command Center sent to Claude won't start; Ask's
+  `/claude` is refused. It's a file (`~/.config/ithaca/local-only`) read on every request, so it applies at once,
+  in conversations already open too. Running `claude` yourself in the shell isn't affected.
 - **Model picker** (`ith-model-pick`): each hand-off runs on Haiku, Sonnet or Opus. A model you name ("use opus")
   wins; otherwise small mechanical jobs get Haiku, hard ones (refactors, concurrency, security, migrations, many
   files, repeated failures) get Opus, the rest Sonnet. Near your limits it steps down: Opus becomes Sonnet at 80% of

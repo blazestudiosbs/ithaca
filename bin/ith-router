@@ -14,6 +14,9 @@ Every request it makes is decided here:
       - the home models aren't answering (the laptop is asleep)
       - you asked for it: start your message with "!claude"
     The home model can also call hand_to_claude itself when a job is beyond it.
+  * local-only mode (`ith-local-only on`, a file in Ithaca's config folder, read on every request) never hands
+    anything to Claude: hand_to_claude is taken out of the model's tools, "!claude" is answered with a note,
+    a stuck job stays with the home model, and a conversation too long for it is asked to /compact.
 
 Old tool output is trimmed (oldest first) so a long session keeps fitting the home model's context.
 Every decision is appended to route.jsonl (time, model, reason, size; never prompt text).
@@ -41,6 +44,9 @@ CONTEXT = int(os.environ.get("ITHACA_LOCAL_CONTEXT", "24576"))       # the main 
 MAX_OUTPUT = int(os.environ.get("ITHACA_LOCAL_MAX_OUTPUT", "4096"))
 STUCK_ERRORS = int(os.environ.get("ITHACA_STUCK_ERRORS", "3"))
 HANDOFF_TOOL = "mcp__handoff__hand_to_claude"
+LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ithaca", "local-only")
+LOCAL_ONLY_NOTE = ("Local-only mode is on: the hand_to_claude tool is switched off, so do the work yourself with the "
+                   "home model. If the job is beyond you, say so plainly and stop.")
 TRIMMED = "[older output removed so the conversation fits the local model]"
 CHARS_PER_TOKEN = 4.0   # measured: a 50,929-character request was 12,003 tokens to the home model
 
@@ -175,6 +181,11 @@ def handoff_just_returned(messages: list) -> str | None:
     return None
 
 
+def local_only() -> bool:
+    """The never-hand-over-to-Claude switch: on while the file exists."""
+    return os.path.exists(LOCAL_ONLY_FILE)
+
+
 def ollama_up() -> bool:
     if not OLLAMA:
         return False
@@ -196,8 +207,10 @@ def connect(timeout: float) -> http.client.HTTPConnection:
 
 # --------------------------------------------------------------------------- deciding
 def decide(body: dict) -> dict:
-    """Returns {"route": "small"|"main"|"claude"|"text", "reason": ...}. May trim `body` in place."""
+    """Returns {"route": "small"|"main"|"claude"|"text"|"none", "reason": ...}. May trim `body` in place."""
     decision = _decide(body)
+    if decision["route"] == "claude" and local_only():
+        return stay_local(decision)
     if decision["route"] == "claude":
         returned = handoff_just_returned(body.get("messages", []))
         if returned is not None:   # Claude has just worked on it: never hand straight back; end the turn instead
@@ -230,6 +243,34 @@ def _decide(body: dict) -> dict:
     if estimate_tokens(body) > budget:
         return {"route": "claude", "reason": "the conversation no longer fits the local model"}
     return {"route": "main", "reason": "local first", "trimmed": cut}
+
+
+def stay_local(decision: dict) -> dict:
+    """What happens instead of a hand-over while local-only mode is on."""
+    reason = decision["reason"]
+    if reason == "you asked for Claude":
+        return {"route": "text", "reason": "you asked for Claude; local-only mode is on",
+                "text": "Local-only mode is on, so Claude isn't used. Ask again without \"!claude\" to carry on with "
+                        "the home model, or turn it off with `ith-local-only off` (Alt+K: Local only)."}
+    if "answering" in reason:
+        return {"route": "none", "reason": reason + "; local-only mode is on",
+                "message": "Your home models aren't answering, and local-only mode is on, so Claude isn't used. "
+                           "Wake the laptop and try again."}
+    if "fits" in reason:
+        return {"route": "text", "reason": reason + "; local-only mode is on",
+                "text": "This conversation is now too long for the home model, and local-only mode is on, so it "
+                        "isn't handed to Claude. Type /compact (or /clear) to carry on."}
+    return {"route": "main", "reason": reason + "; local-only mode is on, so the home model carries on"}
+
+
+def without_handoff(body: dict) -> None:
+    """Local-only mode: the model can't call hand_to_claude, and is told why."""
+    body["tools"] = [t for t in body.get("tools") or [] if t.get("name") != HANDOFF_TOOL]
+    system = body.get("system")
+    if isinstance(system, list):
+        system.append({"type": "text", "text": LOCAL_ONLY_NOTE})
+    else:
+        body["system"] = ((system + "\n\n") if system else "") + LOCAL_ONLY_NOTE
 
 
 def handoff_input(body: dict, decision: dict) -> dict:
@@ -296,8 +337,10 @@ class Handler(BaseHTTPRequestHandler):
         if decision["route"] == "text":
             return self.answer_with_text(body, decision["text"])
         if decision["route"] == "none":
-            return self._json(529, {"type": "error", "error": {"type": "overloaded_error",
-                                    "message": "Your home models aren't answering and Claude can't be reached from here."}})
+            return self._json(529, {"type": "error", "error": {"type": "overloaded_error", "message": decision.get(
+                "message", "Your home models aren't answering and Claude can't be reached from here.")}})
+        if local_only():
+            without_handoff(body)
         self.forward(body, SMALL if decision["route"] == "small" else MAIN)
 
     def forward(self, body: dict, model: str) -> None:
@@ -315,7 +358,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             log(route="error", reason=f"home model unreachable: {exc}")
             return self._json(529, {"type": "error", "error": {"type": "overloaded_error",
-                                    "message": f"The home model didn't answer ({exc}). Try again, or start with !claude."}})
+                                    "message": f"The home model didn't answer ({exc}). Try again" + (
+                                        "." if local_only() else ", or start with !claude.")}})
         self.send_response(upstream.status)
         for key in ("content-type",):
             if upstream.getheader(key):

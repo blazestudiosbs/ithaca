@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -43,6 +44,7 @@ class Decisions(unittest.TestCase):
     def setUp(self):
         self.up = patch.object(router, "ollama_up", return_value=True)
         self.up.start()
+        patch.object(router, "local_only", return_value=False).start()
 
     def tearDown(self):
         patch.stopall()
@@ -99,7 +101,74 @@ class Decisions(unittest.TestCase):
         self.assertEqual(router.decide(huge)["route"], "claude")
 
 
+class LocalOnly(unittest.TestCase):
+    """The never-hand-over-to-Claude switch: nothing goes to Claude while it's on."""
+
+    def setUp(self):
+        self.up = patch.object(router, "ollama_up", return_value=True)
+        self.up.start()
+        patch.object(router, "local_only", return_value=True).start()
+
+    def tearDown(self):
+        patch.stopall()
+
+    def test_asking_for_claude_gets_a_note_instead(self):
+        decision = router.decide(body([ask("!claude refactor the auth module")]))
+        self.assertEqual(decision["route"], "text")
+        self.assertIn("ith-local-only off", decision["text"])
+
+    def test_a_stuck_job_stays_with_the_home_model(self):
+        msgs = [ask("fix the build"), use(1), result(1, True), use(2), result(2, True), use(3), result(3, True)]
+        self.assertEqual(router.decide(body(msgs))["route"], "main")
+
+    def test_laptop_asleep_is_an_error_not_claude(self):
+        self.up.stop()
+        patch.object(router, "ollama_up", return_value=False).start()
+        decision = router.decide(body([ask("add a test")]))
+        self.assertEqual(decision["route"], "none")
+        self.assertIn("local-only", decision["message"])
+
+    def test_too_long_asks_for_compact(self):
+        decision = router.decide(body([ask("y" * 400000)]))
+        self.assertEqual(decision["route"], "text")
+        self.assertIn("/compact", decision["text"])
+
+    def test_the_model_loses_the_handoff_tool_and_is_told_why(self):
+        for system in ("You are Claude Code.", [{"type": "text", "text": "You are Claude Code."}], None):
+            b = body([ask("x")])
+            if system is not None:
+                b["system"] = system
+            router.without_handoff(b)
+            self.assertEqual([t["name"] for t in b["tools"]], ["Bash"])
+            self.assertIn("Local-only mode is on", json.dumps(b["system"]))
+
+    def test_the_switch_is_a_file(self):
+        patch.stopall()
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = Path(tmp) / "local-only"
+            with patch.object(router, "LOCAL_ONLY_FILE", str(flag)):
+                self.assertFalse(router.local_only())
+                flag.touch()
+                self.assertTrue(router.local_only())
+
+    def test_handoff_tool_refuses_without_starting_claude(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = Path(tmp) / "local-only"
+            flag.touch()
+            with patch.object(handoff, "LOCAL_ONLY_FILE", str(flag)), \
+                 patch.object(handoff.subprocess, "run", side_effect=AssertionError("Claude was started")):
+                text, failed = handoff.run_claude({"task": "fix it"})
+        self.assertTrue(failed)
+        self.assertIn("Local-only mode is on", text)
+
+
 class HandoffTool(unittest.TestCase):
+    def setUp(self):
+        patch.object(handoff, "LOCAL_ONLY_FILE", "/nonexistent/ithaca/local-only").start()
+
+    def tearDown(self):
+        patch.stopall()
+
     def test_real_claude_never_inherits_the_router_settings(self):
         seen = {}
 

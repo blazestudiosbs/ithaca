@@ -24,6 +24,8 @@ from datetime import datetime
 URL = os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ithaca")
 ASK_DIR = os.path.join(STATE, "ask")
+# The never-hand-over-to-Claude switch (ith-local-only): while the file exists, /claude is refused.
+LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ithaca", "local-only")
 CURRENT = os.path.join(ASK_DIR, "current.json")
 KEEP_OLD = 20
 
@@ -234,6 +236,10 @@ def ask_local(model, messages, budget):
 
 
 def ask_claude(question, messages):
+    if os.path.exists(LOCAL_ONLY_FILE):
+        say("Local-only mode is on, so Claude isn't used. Ask without /claude, or turn it off with "
+            "ith-local-only off (Alt+K: Local only).", "ITH_AMBER")
+        return ""
     claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     if not os.path.exists(claude):
         say("Claude Code isn't installed yet: open the Claude tab once first.", "ITH_AMBER")
