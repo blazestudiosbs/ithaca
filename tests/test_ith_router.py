@@ -100,6 +100,49 @@ class Decisions(unittest.TestCase):
         huge = body([ask("y" * 400000)])
         self.assertEqual(router.decide(huge)["route"], "claude")
 
+    def long_talk(self, last="are you still working on it?"):
+        """A conversation whose words alone outgrow the home model, ending with a nudge."""
+        msgs = []
+        for i in range(1, 40):
+            msgs += [ask(f"request {i}: " + "w" * 3000), {"role": "assistant", "content": [{"type": "text", "text": "r" * 3000}]}]
+        return msgs + [ask(last)]
+
+    def test_a_long_conversation_leaves_out_its_oldest_turns_instead_of_going_to_claude(self):
+        b = body(self.long_talk())
+        decision = router.decide(b)
+        self.assertEqual(decision["route"], "main")
+        self.assertGreater(decision["dropped"], 0)
+        self.assertLess(router.estimate_tokens(b), router.CONTEXT)
+        first, second = b["messages"][0], b["messages"][1]
+        self.assertTrue(first["content"][0]["text"].startswith(router.DROPPED_NOTE))
+        self.assertIn("request 1", first["content"][0]["text"])          # what was asked in the part left out
+        self.assertEqual(second["role"], "assistant")                       # starts at a reply, never a lone tool result
+        self.assertEqual(router.last_request(b["messages"]), "are you still working on it?")
+        again = body(self.long_talk() + [{"role": "assistant", "content": "ok"}, ask("and now?")])
+        router.decide(again)   # the next turn keeps the same cut, so the prompt's start stays the same
+        self.assertEqual(again["messages"][:3], b["messages"][:3])
+
+    def test_claude_gets_every_request_not_just_the_nudge(self):
+        caveat = ("<local-command-caveat>The command below was run directly</local-command-caveat>\n<command-name>/compact"
+                  "</command-name>\n<local-command-stdout>Compacted</local-command-stdout>\n")
+        msgs = [ask(caveat + "I need to have blackhat able to see the projects and reach the repos"),
+                {"role": "assistant", "content": [{"type": "text", "text": "Working on the projects list."}]},
+                ask("<task-notification>\n<task-id>k1</task-id>\n</task-notification>"),
+                ask("are you still working on it?")]
+        args = router.handoff_input(body(msgs), {"reason": "the conversation no longer fits the local model"})
+        self.assertTrue(args["task"].startswith("are you still working on it?"))
+        self.assertIn("- I need to have blackhat able to see the projects and reach the repos", args["task"])
+        self.assertNotIn("local-command", args["task"])
+        self.assertNotIn("/compact", args["task"])
+        self.assertNotIn("task-id", args["task"])
+        self.assertIn("Working on the projects list.", args["notes"])
+
+    def test_a_conversation_that_cant_be_cut_still_goes_to_claude_whole(self):
+        msgs = [ask("first job"), {"role": "assistant", "content": "ok"}, ask("z" * 200000)]
+        b = body(msgs)
+        self.assertEqual(router.decide(b)["route"], "claude")
+        self.assertEqual(b["messages"][0], msgs[0])
+
 
 class LocalOnly(unittest.TestCase):
     """The never-hand-over-to-Claude switch: nothing goes to Claude while it's on."""

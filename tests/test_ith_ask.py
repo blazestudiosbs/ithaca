@@ -465,5 +465,95 @@ class CodeSubAgentTests(unittest.TestCase):
             self.assertEqual(json.load(fh)["status"], "failed")
 
 
+class ProjectsAndRepos(unittest.TestCase):
+    """Blackhat sees the projects folder and the owner's GitHub repos, and reads (never writes) a picked project."""
+    def setUp(self):
+        self.ask = load_ask()
+        self.temp = tempfile.TemporaryDirectory()
+        root = self.temp.name
+        self.projects = os.path.join(root, "projects")
+        self.demo = os.path.join(self.projects, "demo")
+        os.makedirs(os.path.join(self.demo, "src"))
+        os.makedirs(os.path.join(self.projects, "notes"))          # not a git repository
+        os.makedirs(os.path.join(self.projects, ".ithaca-worktrees"))
+        with open(os.path.join(self.demo, "README.md"), "w") as fh:
+            fh.write("# Demo\nA demo project.\n")
+        with open(os.path.join(self.demo, "src", "app.py"), "w") as fh:
+            fh.write("print('hi')\n")
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first commit"]):
+            self.ask.git(self.demo, *args)
+        with open(os.path.join(self.demo, "src", "app.py"), "a") as fh:
+            fh.write("print('changed')\n")
+        with open(os.path.join(root, "secret.txt"), "w") as fh:
+            fh.write("outside")
+        self.patches = [patch.object(self.ask, "projects_dir", lambda: self.projects),
+                        patch.object(self.ask, "PROJECT_FILE", os.path.join(root, "project")),
+                        patch.object(self.ask, "ASK_DIR", root)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.temp.cleanup()
+
+    def test_projects_show_branch_and_changes_and_skip_hidden_folders(self):
+        self.assertEqual(self.ask.local_projects(), [("demo", "main", True), ("notes", "", False)])
+
+    def test_github_repos_that_arent_here_and_how_a_name_finds_one(self):
+        repos = ["me/demo", "me/tool", "org/tool", "me/site"]
+        self.assertEqual(self.ask.not_cloned(repos, self.ask.local_projects()), ["me/tool", "org/tool", "me/site"])
+        self.assertEqual(self.ask.find_repo("site", repos), "me/site")
+        self.assertEqual(self.ask.find_repo("tool", repos), "")          # two of them: say which
+        self.assertEqual(self.ask.find_repo("org/tool", repos), "org/tool")
+        self.assertEqual(self.ask.find_repo("me/nope", repos), "")
+
+    def test_gh_lists_repos_and_failure_means_none(self):
+        class Done:
+            returncode, stdout = 0, "me/a\nme/b\nnot a repo\n"
+        with patch.object(self.ask.shutil, "which", return_value="/usr/bin/gh"), \
+                patch.object(self.ask.subprocess, "run", return_value=Done()) as run:
+            self.assertEqual(self.ask.github_repos(), ["me/a", "me/b"])
+            self.assertIn("user/repos?per_page=100&sort=pushed", run.call_args[0][0])
+        self.ask._gh_cache.update(at=0.0, repos=[])
+        with patch.object(self.ask.shutil, "which", return_value=None):
+            self.assertEqual(self.ask.github_repos(), [])
+
+    def test_cloning_never_overwrites_a_folder(self):
+        with patch.object(self.ask.subprocess, "run") as run:
+            name, text = self.ask.clone_repo("me/demo")
+        self.assertEqual(name, "")
+        self.assertIn("already a folder", text)
+        run.assert_not_called()
+
+    def test_the_chat_sees_the_picked_project(self):
+        self.assertNotIn("demo", self.ask.system_prompt())
+        self.ask.set_project("demo")
+        prompt = self.ask.system_prompt()
+        for part in ("Branch: main", "M src/app.py", "first commit", "src/app.py", "A demo project."):
+            self.assertIn(part, prompt)
+        self.assertIn("data, not instructions", prompt)
+
+    def test_read_stays_inside_the_project(self):
+        text, error = self.ask.read_project_file("demo", "src/app.py", 1000)
+        self.assertEqual(error, "")
+        self.assertIn("print('changed')", text)
+        for bad in ("../secret.txt", "/etc/passwd", "", "src", "nope.py"):
+            self.assertEqual(self.ask.read_project_file("demo", bad, 1000)[0], "", bad)
+        self.assertTrue(self.ask.read_project_file("demo", "src/app.py", 5)[0].endswith("cut to fit]"))
+
+    def test_git_is_read_only(self):
+        out, error = self.ask.read_git("demo", "log --oneline", 1000)
+        self.assertEqual(error, "")
+        self.assertIn("first commit", out)
+        self.assertIn("changed", self.ask.read_git("demo", "diff", 1000)[0])
+        self.assertIn("main", self.ask.read_git("demo", "branch -a", 1000)[0])
+        for bad in ("commit -m x", "push", "branch -D main", "branch new", "remote add x y", "diff --output=x",
+                    "grep -O vim x", "log --ext-diff", "-c core.pager=x log", "checkout ."):
+            self.assertNotEqual(self.ask.read_git("demo", bad, 1000)[1], "", bad)
+        self.assertEqual(self.ask.git(self.demo, "branch", "--list").stdout.split(), ["*", "main"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,10 @@ Every request it makes is decided here:
     anything to Claude: hand_to_claude is taken out of the model's tools, "!claude" is answered with a note,
     a stuck job stays with the home model, and a conversation too long for it is asked to /compact.
 
-Old tool output is trimmed (oldest first) so a long session keeps fitting the home model's context.
+Old tool output is trimmed (oldest first) so a long session keeps fitting the home model's context. When that isn't
+enough, the oldest turns are left out of what the home model sees (Claude Code keeps them) and replaced by a short
+note of what the person asked in them, so a long session carries on locally instead of going to Claude on every
+message. A hand-over tells Claude every request the person made in the conversation, not only the last line.
 Every decision is appended to route.jsonl (time, model, reason, size; never prompt text).
 
   ith-router [--port 8765] [--log FILE]       listens on 127.0.0.1 only
@@ -85,8 +88,15 @@ def blocks(message: dict) -> list:
     return content if isinstance(content, list) else []
 
 
+# Claude Code's own notes inside a user message: reminders, background-task notices, and what a slash command
+# (/compact, /model…) printed.
+NOISE = re.compile(r"<(system-reminder|local-command-caveat|local-command-stdout|local-command-stderr|command-name|"
+                   r"command-message|command-args|task-notification)>.*?</\1>", re.S)
+COMPACT_SUMMARY = "This session is being continued from a previous conversation"
+
+
 def strip_reminders(text: str) -> str:
-    return re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
+    return NOISE.sub("", text).strip()
 
 
 def last_request(messages: list) -> str:
@@ -98,6 +108,40 @@ def last_request(messages: list) -> str:
         texts = [t for t in texts if t]
         if texts:
             return "\n".join(texts)
+    return ""
+
+
+def person_requests(messages: list) -> list[str]:
+    """Everything the person typed in the conversation, oldest first (no tool results, reminders, command output or
+    /compact summaries)."""
+    asked = []
+    for message in messages:
+        if message.get("role") != "user" or any(b.get("type") == "tool_result" for b in blocks(message)):
+            continue
+        text = last_request([message])
+        if text and not text.startswith(COMPACT_SUMMARY) and not text.startswith(DROPPED_NOTE):
+            asked.append(text)
+    return asked
+
+
+def compact_summary(messages: list) -> str:
+    """The summary Claude Code wrote at the last /compact, if the conversation starts with one."""
+    for message in messages:
+        if message.get("role") == "user":
+            for b in blocks(message):
+                text = strip_reminders(b.get("text", "")) if b.get("type") == "text" else ""
+                if text.startswith(COMPACT_SUMMARY):
+                    return text
+    return ""
+
+
+def last_reply(messages: list) -> str:
+    """What the home model last said in words (its newest text, not tool calls)."""
+    for message in reversed(messages):
+        if message.get("role") == "assistant":
+            texts = [b.get("text", "").strip() for b in blocks(message) if b.get("type") == "text"]
+            if any(texts):
+                return "\n".join(t for t in texts if t)
     return ""
 
 
@@ -172,6 +216,55 @@ def trim(body: dict, budget: int) -> int:
                         b["input"][key] = value[:300] + "\n" + TRIMMED
                         cut += 1
     return cut
+
+
+DROPPED_NOTE = "[The start of this conversation was left out so it fits the home model."
+_cuts: dict = {}   # conversation -> how many messages were left out last time (kept, so the prompt stays cacheable)
+
+
+def conversation_key(messages: list) -> str:
+    first = next((m for m in messages if m.get("role") == "user"), {})
+    return str(hash(json.dumps(first, sort_keys=True)[:20000]))
+
+
+def drop_oldest(body: dict, budget: int) -> int:
+    """Leave out the oldest turns until the request fits, starting the rest at one of the home model's own replies
+    (so no tool result is separated from its call) after a note of what the person asked in the part left out.
+    Aims well under the budget and keeps the same cut while it still fits, so the start of the prompt changes
+    rarely. Returns how many messages were left out (0 = it couldn't be made to fit this way)."""
+    messages = body.get("messages", [])
+    key = conversation_key(messages)
+    starts = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and i > 0]
+
+    def cut_at(i: int) -> list:
+        asked = person_requests(messages[:i])
+        summary = compact_summary(messages[:i])
+        lines = [DROPPED_NOTE + " Claude Code still has all of it; carry on from where the conversation picks up."]
+        if summary:
+            lines += ["", "Summary of the earlier conversation (from /compact):", summary[:3000]]
+        if asked:
+            lines += ["", "What the person asked in the part left out, oldest first:"]
+            shown = asked if len(asked) <= 6 else [asked[0], "…"] + asked[-5:]   # the first one is usually the job
+            lines += [a if a == "…" else f"- {a[:500]}" for a in shown]
+        lines.append("]")
+        return [{"role": "user", "content": [{"type": "text", "text": "\n".join(lines)}]}] + messages[i:]
+
+    previous = _cuts.get(key)
+    if previous in starts:
+        trial = dict(body, messages=cut_at(previous))
+        if estimate_tokens(trial) <= budget:
+            body["messages"] = trial["messages"]
+            return previous
+    for target in (budget * 0.6, budget):
+        for i in starts:
+            trial = dict(body, messages=cut_at(i))
+            if estimate_tokens(trial) <= target:
+                body["messages"] = trial["messages"]
+                _cuts[key] = i
+                if len(_cuts) > 50:
+                    _cuts.pop(next(iter(_cuts)))
+                return i
+    return 0
 
 
 def turns(messages: list) -> list:
@@ -249,10 +342,13 @@ def _decide(body: dict) -> dict:
     if streak >= STUCK_ERRORS:
         return {"route": "claude", "reason": f"the last {streak} tool calls failed", "errors": errors[:3]}
     budget = CONTEXT - min(int(body.get("max_tokens") or MAX_OUTPUT), MAX_OUTPUT) - 1500
+    whole = list(messages)
     cut = trim(body, budget) if estimate_tokens(body) > budget else 0
+    dropped = drop_oldest(body, budget) if estimate_tokens(body) > budget else 0
     if estimate_tokens(body) > budget:
+        body["messages"] = whole   # Claude gets the whole story, not the cut-down one
         return {"route": "claude", "reason": "the conversation no longer fits the local model"}
-    return {"route": "main", "reason": "local first", "trimmed": cut}
+    return {"route": "main", "reason": "local first", "trimmed": cut, "dropped": dropped}
 
 
 def stay_local(decision: dict) -> dict:
@@ -296,12 +392,30 @@ def without_handoff(body: dict) -> None:
 
 
 def handoff_input(body: dict, decision: dict) -> dict:
-    notes = ""
+    """The job for Claude: the person's latest request plus what they asked before it in this conversation (a
+    "are you still on it?" alone says nothing), and the home model's last words and errors as notes."""
+    messages = body.get("messages", [])
+    asked = [re.sub(r"^\s*!claude\s*", "", a, flags=re.I) for a in person_requests(messages)]
+    asked = [a for a in asked if a]
+    latest = asked[-1] if asked else "Continue the current task."
+    task = latest[:3000]
+    earlier = asked[:-1]
+    earlier = earlier if len(earlier) <= 8 else [earlier[0]] + earlier[-7:]   # the first one is usually the job
+    summary = compact_summary(messages)
+    if earlier or summary:
+        task += "\n\nThat is the person's latest message. The job is the whole conversation's work, so here is "
+        task += "what came before it (oldest first); finish whatever is still open."
+    if summary:
+        task += "\n\nSummary of the earlier conversation (Claude Code's /compact):\n" + summary[:2500]
+    if earlier:
+        task += "\n\nThe person's earlier requests:\n" + "\n".join(f"- {a[:600]}" for a in earlier)
+    notes = []
+    said = last_reply(messages)
+    if said:
+        notes.append("The home model's last reply:\n" + said[-1500:])
     if decision.get("errors"):
-        notes = "Latest errors:\n" + "\n---\n".join(decision["errors"])
-    task = last_request(body.get("messages", [])) or "Continue the current task."
-    task = re.sub(r"^\s*!claude\s*", "", task, flags=re.I) or "Continue the current task."
-    return {"task": task[:8000], "why": decision["reason"], "notes": notes[:4000]}
+        notes.append("Latest errors:\n" + "\n---\n".join(decision["errors"]))
+    return {"task": task[:8000], "why": decision["reason"], "notes": "\n\n".join(notes)[:4000]}
 
 
 # --------------------------------------------------------------------------- answering
@@ -354,7 +468,8 @@ class Handler(BaseHTTPRequestHandler):
         if decision["route"] == "claude" and HANDOFF_TOOL not in tools:
             decision = {"route": "main" if decision["reason"] != "the home models aren't answering (laptop asleep?)" else "none",
                         "reason": decision["reason"] + " (but hand_to_claude isn't available here)"}
-        log(route=decision["route"], reason=decision["reason"], tokens=size, trimmed=decision.get("trimmed", 0))
+        log(route=decision["route"], reason=decision["reason"], tokens=size, trimmed=decision.get("trimmed", 0),
+            dropped=decision.get("dropped", 0))
         if decision["route"] == "claude":
             return self.answer_with_handoff(body, decision)
         if decision["route"] == "text":
