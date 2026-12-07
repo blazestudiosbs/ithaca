@@ -25,7 +25,10 @@ ITHACA_BLACKHAT_CODE_MODEL (default huihui_ai/qwen3-abliterated:8b, a tool-capab
 inside the job's own copy of the project (git worktree, branch ithaca/blackhat-<job>); each step is a commit there.
 They may read, edit and create files in the copy and run the usual test/build commands. Other commands are turned
 down during the step and asked about after it (allowed ones run exactly as written, once the same sub-agent
-carries on); sudo and OpenCode's JavaScript execute tool never run. A step stops after
+carries on); sudo and OpenCode's JavaScript execute tool never run. After each code step Blackhat runs the
+project's own tests itself (npm test, go test, cargo test, pytest or unittest, when it has them); if they fail the
+same sub-agent gets the error and up to two more tries, and the step only gets a tick when they pass. The job ends
+with what really changed, from git and those checks, not from what the model says. A step stops after
 ITHACA_BLACKHAT_STEP_MINUTES (default 20). /merge brings the branch in with the rules of Ithaca's other agents
 (never into a project with its own uncommitted changes; backs out on a conflict); /discard throws it away.
 
@@ -616,6 +619,9 @@ SAFE_COMMANDS = ("python3 -m unittest", "python -m unittest", "python3 -m pytest
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 REFUSED = re.compile(r"permission requested: (?:shell|bash) \((.*)\); auto-rejecting")
 GIT_ID = ["-c", "user.name=Blackhat", "-c", "user.email=blackhat@ithaca.local"]
+JUNK = [":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc", ":(exclude,glob)**/node_modules/**",
+        ":(exclude,glob)**/.pytest_cache/**", ":(exclude,glob)**/target/**"]   # never committed for a step
+FIX_TRIES = 2   # more turns for the same sub-agent when the project's tests fail after its step
 
 
 def projects_dir():
@@ -707,7 +713,9 @@ class CodeAgent:
             port = s.getsockname()[1]
         config = {"model": f"ollama/{CODE_MODEL}", "small_model": f"ollama/{CODE_MODEL}", "share": "disabled",
                   "autoupdate": False, "permission": permission_rules(self.approved)}
-        env = dict(os.environ, OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_SERVER_PASSWORD=self.password)
+        # PWD too: OpenCode takes its folder from it, not from the real working directory
+        env = dict(os.environ, PWD=self.folder, OPENCODE_CONFIG_CONTENT=json.dumps(config),
+                   OPENCODE_SERVER_PASSWORD=self.password)
         self.proc = subprocess.Popen(["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(port)],
                                      cwd=self.folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, start_new_session=True)
@@ -740,10 +748,11 @@ class CodeAgent:
         self.proc, self.url = None, ""
 
     def run(self, session, prompt, on_line, limit=STEP_SECONDS):
-        """One turn of the step's conversation. Returns (output, turned-down commands, timed out)."""
+        """One turn of the step's conversation. Returns (output, turned-down commands, timed out); raises when
+        OpenCode itself fails (an error and no work)."""
         if not self.url and not self.start():
             raise RuntimeError("OpenCode didn't start")
-        env = dict(os.environ, OPENCODE_PASSWORD=self.password)
+        env = dict(os.environ, PWD=self.folder, OPENCODE_PASSWORD=self.password)
         proc = subprocess.Popen(["opencode", "run", "--server", self.url, "--session", session,
                                  "-m", f"ollama/{CODE_MODEL}", prompt], cwd=self.folder, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -764,8 +773,10 @@ class CodeAgent:
                 line = ANSI.sub("", line).rstrip("\n")
                 out.append(line)
                 found = REFUSED.search(line)
-                if found and found.group(1).strip() not in refused:
-                    refused.append(found.group(1).strip())
+                # OpenCode checks each part of a chained command (a && b) on its own and lists them with ", "
+                for part in (found.group(1).split(", ") if found else []):
+                    if part.strip() and part.strip() not in refused:
+                        refused.append(part.strip())
                 on_line(line + "\n")
         finally:
             if proc.poll() is None:
@@ -774,7 +785,11 @@ class CodeAgent:
                     proc.wait(timeout=10)
                 except Exception:  # noqa: BLE001
                     os.killpg(proc.pid, signal.SIGKILL)
-        return "\n".join(out), refused, late
+        text = "\n".join(out)
+        if not late and proc.returncode and not re.search(r"^> build", text, re.M):
+            error = next((line for line in reversed(out) if line.strip()), "no output")
+            raise RuntimeError(f"OpenCode failed: {error.strip()[:200]}")
+        return text, refused, late
 
 
 def code_step_prompt(goal, steps, i, notes):
@@ -812,16 +827,53 @@ def ask_owner(refused):
 
 
 def commit_step(folder, i, title):
-    if not git(folder, "status", "--porcelain").stdout.strip():
+    git(folder, "add", "-A", "--", ".", *JUNK)
+    if git(folder, "diff", "--cached", "--quiet").returncode == 0:
         return ""
-    git(folder, "add", "-A")
     git(folder, *GIT_ID, "commit", "-q", "-m", f"blackhat: step {i + 1}: {title}")
     return git(folder, "show", "--stat", "--format=", "HEAD").stdout.strip()
 
 
+def check_command(folder):
+    """The project's own test command (one from the allowed list), or [] when there's nothing to run."""
+    def has(name):
+        return os.path.exists(os.path.join(folder, name))
+    if has("package.json"):
+        try:
+            with open(os.path.join(folder, "package.json"), encoding="utf-8") as fh:
+                if (json.load(fh).get("scripts") or {}).get("test"):
+                    return ["npm", "test"]
+        except (OSError, ValueError):
+            pass
+    if has("go.mod"):
+        return ["go", "test", "./..."]
+    if has("Cargo.toml"):
+        return ["cargo", "test"]
+    python_tests = has("tests") or any(re.match(r"test_.*\.py$", n) for n in os.listdir(folder))
+    if python_tests:
+        if (has("pytest.ini") or has("conftest.py") or has("pyproject.toml")) and shutil.which("pytest"):
+            return ["python3", "-m", "pytest", "-q"]
+        return ["python3", "-m", "unittest"]
+    return []
+
+
+def run_check(folder, cmd):
+    """(passed, the end of its output)."""
+    try:
+        done = subprocess.run(cmd, cwd=folder, capture_output=True, text=True, timeout=600,
+                              env=dict(os.environ, PWD=folder, PYTHONDONTWRITEBYTECODE="1"),
+                              stdin=subprocess.DEVNULL)   # no stale or stray bytecode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"{' '.join(cmd)} didn't finish: {type(exc).__name__}"
+    out = (done.stdout + done.stderr).strip()
+    if "NO TESTS RAN" in out or re.search(r"\bRan 0 tests\b|no tests ran", out):
+        return True, ""   # nothing to check
+    return done.returncode == 0, out[-1500:]
+
+
 def code_step(agent, job, goal, steps, i, notes, on_line):
     """One code step: a turn in OpenCode, then the owner decides on what was turned down (once), then a commit."""
-    session = f"blackhat-{job.id}-{i + 1}"
+    session = "ses_" + os.urandom(13).hex()   # OpenCode only takes ids that start with "ses"
     output, refused, late = agent.run(session, code_step_prompt(goal, steps, i, notes), on_line)
     allowed = ask_owner(refused) if refused and not late else []
     if allowed:
@@ -831,11 +883,46 @@ def code_step(agent, job, goal, steps, i, notes, on_line):
         more, _, late = agent.run(session, "You may now run exactly these commands: " + "; ".join(allowed)
                                   + ". Run them, finish the step, and end with your summary.", on_line)
         output += "\n" + more
+    cmd, check = check_command(agent.folder), ""
+    for attempt in range(FIX_TRIES + 1):
+        if not cmd or late:
+            break
+        on_line(f"\n$ {' '.join(cmd)}   (Blackhat's own check)\n")
+        passed, result = run_check(agent.folder, cmd)
+        on_line((result[-600:] + "\n") if result else "")
+        check = f"Check `{' '.join(cmd)}`: " + ("passed." if passed else "FAILED.\n" + result[-600:])
+        if passed or attempt == FIX_TRIES:
+            break
+        on_line(f"(the check failed: the sub-agent gets another try, {attempt + 1}/{FIX_TRIES})\n")
+        more, _, late = agent.run(session, f"Your change doesn't pass the project's check `{' '.join(cmd)}`:\n\n"
+                                  f"{result[-1200:]}\n\nFix the code (edit the files; keep what was already there "
+                                  "and works) so the check passes, then end with your summary.", on_line)
+        output += "\n" + more
     stat = commit_step(agent.folder, i, steps[i]["title"])
+    files = git(agent.folder, "show", "--name-only", "--format=", "HEAD").stdout.split() if stat else []
+    job.record["steps"][i]["code"] = {"files": files, "check": " ".join(cmd) if cmd and check else "",
+                                      "passed": bool(check) and check.endswith("passed."), "late": late}
     tail = output[-NOTE_CHARS:].strip()
     if late:
         tail += f"\n(stopped after {STEP_SECONDS // 60} minutes)"
-    return (f"Files changed:\n{stat}\n\n" if stat else "No files changed.\n\n") + tail
+    head = f"Files changed:\n{stat}\n\n" if stat else "No files changed.\n\n"
+    return head + (check + "\n\n" if check else "") + tail
+
+
+def code_report(record, branch):
+    """What the code steps really did, from git and the checks (not from what a model says)."""
+    lines = ["What changed (from git and the checks):"]
+    for n, step in enumerate(record["steps"]):
+        info = step.get("code")
+        if info is None:
+            continue
+        files = ", ".join(info["files"][:8]) + (f" and {len(info['files']) - 8} more" if len(info["files"]) > 8 else "")
+        check = (f"{info['check']} passed" if info["passed"] else f"{info['check']} FAILS") if info["check"] else "no tests to run"
+        mark = "✓" if info["files"] and (info["passed"] or not info["check"]) else "·"
+        lines.append(f"{mark} {n + 1}. {step['title']}: " + (f"changed {files}; {check}" if info["files"] else "no files changed")
+                     + ("; stopped at the time limit" if info.get("late") else ""))
+    lines.append(f"Branch: {branch}.")
+    return "\n".join(lines)
 
 
 def save_last_job(record):
@@ -931,18 +1018,30 @@ def run_job(model, goal, steps, swap=None, budget=20000, project=""):
                 result = stream_to(model, prompt, on_text)
             if out:
                 out.end()
-            job.record["steps"][i].update(status="done" if result else "empty", result=result)
+            ok = bool(result) and not (coding and (result.startswith("No files changed") or "`: FAILED." in result))
+            job.record["steps"][i].update(status="done" if ok else "empty", result=result)
             job.save()
-            job.emit(t="stepdone", i=i, ok=bool(result))
+            job.emit(t="stepdone", i=i, ok=ok)
             if panel and not coding:   # the "●" line is right above: replace it
                 print("\033[1A\r\033[K", end="")
-            say(f"{'✓' if result else '·'} {i + 1}/{len(steps)} {step['title']}", "ITH_GREEN" if result else "ITH_AMBER")
+            why = "  (no files changed)" if result.startswith("No files changed") else "  (its check fails)"
+            say(f"{'✓' if ok else '·'} {i + 1}/{len(steps)} {step['title']}" + (why if result and not ok else ""),
+                "ITH_GREEN" if ok else "ITH_AMBER")
             results.append((step["title"], result))
             notes.append((i, (result[:NOTE_CHARS] + "…") if len(result) > NOTE_CHARS else result))
         if agent:
             agent.stop()
             if swap:
                 swap.begin(model)   # the chat model writes the answer
+        if copy and all(s.get("kind") == "code" for s in steps):   # nothing for a model to write
+            answer = code_report(job.record, copy["branch"])
+            for line in answer.splitlines():
+                say(line, "ITH_ACCENT2")
+            job.emit(t="text", s="\n" + answer + "\n")
+            say("Your project isn't touched. /merge brings it in, /discard throws it away.", "ITH_ACCENT2")
+            job.record["answer"] = answer
+            job.finish("done")
+            return answer
         job.emit(t="combine")
         say("Putting it together…", "ITH_DIM")
         print()
@@ -951,12 +1050,17 @@ def run_job(model, goal, steps, swap=None, budget=20000, project=""):
         out = Renderer()
         answer = stream_to(model, [{"role": "system", "content": system_prompt()}, {"role": "user", "content":
             f"Goal: {goal}\n\nSeparate assistants did these parts:\n\n{body}\n\nCombine them into one complete, "
-            "well-organised answer to the goal. Keep everything useful, remove repetition, fix contradictions."}],
+            "well-organised answer to the goal. Keep everything useful, remove repetition, fix contradictions. "
+            "Where a part lists files changed and a check, report those facts as they are: a part with no files "
+            "changed changed nothing, and a FAILED check means the code doesn't work yet, whatever the part claims."}],
             lambda piece: (out.feed(piece), job.emit(t="text", s=piece)))
         out.end()
         if copy:
-            say(f"The code is on branch {copy['branch']} (in its own copy of {project}); your project isn't "
-                "touched. /merge brings it in, /discard throws it away.", "ITH_ACCENT2")
+            report = code_report(job.record, copy["branch"])
+            for line in report.splitlines():
+                say(line, "ITH_ACCENT2")
+            say("Your project isn't touched. /merge brings it in, /discard throws it away.", "ITH_ACCENT2")
+            answer += "\n\n" + report
         job.record["answer"] = answer
         job.finish("done")
         return answer
@@ -966,7 +1070,10 @@ def run_job(model, goal, steps, swap=None, budget=20000, project=""):
         job.finish("stopped")
         return ""
     except Exception as exc:  # noqa: BLE001
-        say(f"The job stopped: the model didn't answer ({type(exc).__name__}).", "ITH_AMBER")
+        why = str(exc) if isinstance(exc, RuntimeError) else f"the model didn't answer ({type(exc).__name__})"
+        say(f"The job stopped: {why}.", "ITH_AMBER")
+        if copy:
+            say(f"Anything already done is on {copy['branch']}: /merge or /discard.", "ITH_DIM")
         job.finish("failed")
         return ""
     finally:

@@ -318,8 +318,10 @@ class CodeSubAgentTests(unittest.TestCase):
 
         steps = [{"title": "Notes", "kind": "text", "task": "plan"}, {"title": "Write code", "kind": "code", "task": "do"}]
         with patch.object(self.ask, "CodeAgent", FakeAgent), patch("builtins.input", lambda *a: "y"):
-            self.assertEqual(self.ask.run_job("dolphin3:8b", "goal", steps, project="demo"), "combined")
-        self.assertEqual(runs[0], ("run", runs[0][1]))
+            answer = self.ask.run_job("dolphin3:8b", "goal", steps, project="demo")
+        self.assertTrue(answer.startswith("combined"))
+        self.assertIn("2. Write code: changed f1.py, f3.py; no tests to run", answer)   # facts from git
+        self.assertTrue(runs[0][1].startswith("ses"))                     # OpenCode only takes its own id format
         self.assertIn(("start", ["pip install rich"]), runs)              # only the plain command was offered
         self.assertEqual(runs[0][1], [r for r in runs if r[0] == "run"][1][1])   # same session
         job = self.ask.last_job()
@@ -337,6 +339,100 @@ class CodeSubAgentTests(unittest.TestCase):
         self.assertFalse(os.path.isdir(job["folder"]))
         self.assertEqual(self.ask.last_job(), {})
 
+    def test_opencode_works_in_the_copy_wherever_the_tab_was_started(self):
+        seen = []
+
+        class Proc:
+            returncode, pid = 0, 1
+            stdout = None
+
+            def poll(self):
+                return 0
+        def popen(cmd, cwd=None, env=None, **k):
+            seen.append((cwd, env["PWD"]))
+            return Proc()
+        agent = self.ask.CodeAgent(self.main)
+        agent.url = "http://127.0.0.1:1"
+        with patch.object(self.ask.subprocess, "Popen", popen), patch.object(self.ask.select, "select", lambda *a: ([], [], [])), \
+                patch.dict(os.environ, {"PWD": "/tmp"}):
+            agent.run("ses_x", "do it", lambda line: None)
+        self.assertEqual(seen, [(self.main, self.main)])   # OpenCode reads PWD, not the real working directory
+
+    def test_a_failing_check_goes_back_to_the_same_sub_agent_and_caches_arent_committed(self):
+        turns = []
+
+        class Fixer(self.ask.CodeAgent):
+            def start(agent):
+                return True
+
+            def stop(agent):
+                pass
+
+            def run(agent, session, prompt, on_line, limit=0):
+                turns.append((session, prompt))
+                good = len(turns) > 1
+                with open(os.path.join(agent.folder, "calc.py"), "w") as fh:
+                    fh.write("def add(a, b):\n    return a %s b\n" % ("+" if good else "-"))
+                with open(os.path.join(agent.folder, "test_calc.py"), "w") as fh:
+                    fh.write("import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n"
+                             "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+                return "done, all tests pass", [], False
+        steps = [{"title": "Fix", "kind": "code", "task": "fix add"}]
+        with patch.object(self.ask, "CodeAgent", Fixer):
+            self.ask.run_job("dolphin3:8b", "goal", steps, project="demo")
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[0][0], turns[1][0])                       # same session
+        self.assertIn("doesn't pass the project's check", turns[1][1])
+        job_dir = os.path.join(self.ask.JOBS_DIR, os.listdir(self.ask.JOBS_DIR)[0])
+        with open(os.path.join(job_dir, "job.json")) as fh:
+            step = json.load(fh)["steps"][0]
+        self.assertEqual(step["status"], "done")
+        self.assertIn("passed.", step["result"])
+        files = self.ask.git(self.main, "show", "--name-only", "--format=", self.ask.last_job()["branch"]).stdout.split()
+        self.assertEqual(sorted(files), ["calc.py", "test_calc.py"])     # no __pycache__
+
+    def test_a_check_that_still_fails_is_not_a_tick(self):
+        class Liar(self.ask.CodeAgent):
+            def start(agent):
+                return True
+
+            def stop(agent):
+                pass
+
+            def run(agent, session, prompt, on_line, limit=0):
+                with open(os.path.join(agent.folder, "test_x.py"), "w") as fh:
+                    fh.write("import unittest\nclass T(unittest.TestCase):\n    def test(self):\n        self.fail()\n")
+                return "all tests pass", [], False
+        with patch.object(self.ask, "CodeAgent", Liar):
+            self.ask.run_job("dolphin3:8b", "goal", [{"title": "X", "kind": "code", "task": "x"}], project="demo")
+        job_dir = os.path.join(self.ask.JOBS_DIR, os.listdir(self.ask.JOBS_DIR)[0])
+        with open(os.path.join(job_dir, "job.json")) as fh:
+            step = json.load(fh)["steps"][0]
+        self.assertEqual(step["status"], "empty")
+        self.assertIn("FAILED", step["result"])
+        report = self.ask.code_report({"steps": [step]}, "b")
+        self.assertIn("· 1. X: changed test_x.py; python3 -m unittest FAILS", report)   # not the model's "all pass"
+
+    def test_a_chained_command_is_asked_about_part_by_part(self):
+        lines = ["> build\n", "\x1b[93m! \x1b[0mpermission requested: shell (pip install pytest, pytest -v); auto-rejecting\n",
+                 "! permission requested: shell (pip install pytest, pytest -v); auto-rejecting\n", ""]
+
+        class Out:
+            def readline(self):
+                return lines.pop(0)
+
+        class Proc:
+            returncode, pid, stdout = 0, 1, Out()
+
+            def poll(self):
+                return 0 if not lines else None
+        agent = self.ask.CodeAgent(self.main)
+        agent.url = "http://127.0.0.1:1"
+        with patch.object(self.ask.subprocess, "Popen", lambda *a, **k: Proc()), \
+                patch.object(self.ask.select, "select", lambda r, *a: (r, [], [])):
+            _, refused, _ = agent.run("ses_x", "do it", lambda line: None)
+        self.assertEqual(refused, ["pip install pytest", "pytest -v"])
+
     def test_plans_on_a_project_mark_each_step_text_or_code(self):
         sent = []
 
@@ -350,6 +446,23 @@ class CodeSubAgentTests(unittest.TestCase):
             steps = self.ask.plan_job("dolphin3:8b", "job", "demo")
         self.assertEqual([s["kind"] for s in steps], ["code", "text"])
         self.assertEqual(sent[0]["format"], self.ask.CODE_SCHEMA)
+
+    def test_an_opencode_failure_stops_the_job_instead_of_inventing_an_answer(self):
+        class Broken(self.ask.CodeAgent):
+            def start(agent):
+                return True
+
+            def stop(agent):
+                pass
+
+            def run(agent, *a, **k):
+                raise RuntimeError("OpenCode failed: bad session")
+        steps = [{"title": "Code", "kind": "code", "task": "do"}]
+        with patch.object(self.ask, "CodeAgent", Broken):
+            self.assertEqual(self.ask.run_job("dolphin3:8b", "goal", steps, project="demo"), "")
+        job_dir = os.path.join(self.ask.JOBS_DIR, os.listdir(self.ask.JOBS_DIR)[0])
+        with open(os.path.join(job_dir, "job.json")) as fh:
+            self.assertEqual(json.load(fh)["status"], "failed")
 
 
 if __name__ == "__main__":
