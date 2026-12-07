@@ -12,6 +12,7 @@ Claude usage (5-hour, weekly and monthly limits)	clear; /opt/ithaca/bin/ith-usag
 Go to the shell	ith-go tab shell
 Ask a question (general assistant)	ith-go tab ask
 Blackhat: chat with an uncensored home model	ith-go tab blackhat
+Blackhat: give the GPU back to the main model now	tmux display-message -d 6000 "$(/opt/ithaca/bin/ith-ask --blackhat --release-gpu)"
 Next project in this tab	ith-go cycle 1
 Previous project in this tab	ith-go cycle -1
 Bring this agent's work into the project	ith-merge in

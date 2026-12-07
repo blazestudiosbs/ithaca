@@ -3,6 +3,8 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -37,49 +39,84 @@ class GpuSwapTests(unittest.TestCase):
     def setUp(self):
         self.ask = load_ask()
         self.ollama = FakeOllama()
-        self.patches = [patch.object(self.ask, "call", self.ollama), patch.object(self.ask, "say", lambda *a, **k: None)]
+        self.temp = tempfile.TemporaryDirectory()
+        self.patches = [patch.object(self.ask, "call", self.ollama), patch.object(self.ask, "say", lambda *a, **k: None),
+                        patch.object(self.ask, "ASK_DIR", self.temp.name),
+                        patch.object(self.ask, "GPU_FILE", os.path.join(self.temp.name, "gpu.json"))]
         for p in self.patches:
             p.start()
 
     def tearDown(self):
         for p in self.patches:
             p.stop()
+        self.temp.cleanup()
 
-    def test_the_main_model_makes_room_once_and_comes_back_to_stay(self):
+    def chat(self, swap, model="dolphin3:8b"):
+        swap.begin(model)
+        swap.end()
+        return self.ask.gpu_record()["last"]
+
+    def test_the_main_model_makes_room_once_and_comes_back_only_after_the_quiet_time(self):
         swap = self.ask.GpuSwap(idle=600)
-        swap.begin("dolphin3:8b")
-        swap.end()
-        swap.begin("dolphin3:8b")          # later messages don't unload anything again
-        swap.end()
+        self.chat(swap)
+        last = self.chat(swap)              # later messages don't unload anything again
         self.assertEqual(self.ollama.calls, [("/api/generate", "qwen3.5:9b", 0)])
-        self.assertFalse(swap.due(swap.last + 599))
-        self.assertTrue(swap.due(swap.last + 600))
-        swap.give_back(announce=False)
+        self.assertEqual(self.ask.release_gpu(600, now=last + 599), "")
+        self.assertEqual(self.ask.release_gpu(600, now=last + 600), "dolphin3:8b")
         self.assertEqual(self.ollama.calls[1:], [("/api/generate", "dolphin3:8b", 0), ("/api/generate", "qwen3.5:9b", -1)])
-        self.assertFalse(swap.due(swap.last + 10_000))   # given back once
+        self.assertEqual(self.ask.release_gpu(600, now=last + 10_000), "")   # given back once
 
-    def test_never_given_back_mid_reply(self):
+    def test_never_given_back_mid_reply_unless_the_mark_is_stale(self):
         swap = self.ask.GpuSwap(idle=1)
         swap.begin("dolphin3:8b")
-        self.assertFalse(swap.due(swap.last + 3600))
+        last = self.ask.gpu_record()["last"]
+        self.assertEqual(self.ask.release_gpu(1, now=last + 60), "")
+        self.assertEqual(self.ask.release_gpu(1, now=last + self.ask.STALE_BUSY + 1), "dolphin3:8b")
+
+    def test_done_gives_it_back_at_once(self):
+        swap = self.ask.GpuSwap(idle=600)
+        self.chat(swap)
+        self.assertEqual(self.ask.release_gpu(force=True), "dolphin3:8b")
+        self.assertEqual(self.ollama.calls[-1], ("/api/generate", "qwen3.5:9b", -1))
 
     def test_switching_uncensored_models_drops_the_previous_one(self):
         swap = self.ask.GpuSwap()
-        swap.begin("dolphin3:8b")
-        swap.end()
+        self.chat(swap)
         swap.begin("other-uncensored:7b")
         self.assertEqual(self.ollama.calls[-1], ("/api/generate", "dolphin3:8b", 0))
-        self.assertEqual(swap.active, "other-uncensored:7b")
+        self.assertEqual(self.ask.gpu_record()["model"], "other-uncensored:7b")
 
-    def test_closing_the_tab_hands_the_gpu_back_from_a_detached_helper(self):
+    def test_closing_the_tab_doesnt_switch_but_leaves_a_timer(self):
         swap = self.ask.GpuSwap()
-        swap.begin("dolphin3:8b")
+        self.chat(swap)
+        calls = len(self.ollama.calls)
         with patch.object(self.ask.subprocess, "Popen") as popen:
             swap.hand_off()
-            swap.hand_off()                # twice is harmless
+            swap.hand_off()                # once is enough
+        self.assertEqual(len(self.ollama.calls), calls)            # nothing unloaded or loaded on close
         self.assertEqual(popen.call_count, 1)
-        self.assertEqual(popen.call_args[0][0][-2:], ["--restore-gpu", "dolphin3:8b"])
+        self.assertIn("--gpu-timer", popen.call_args[0][0])
         self.assertTrue(popen.call_args[1]["start_new_session"])
+        with patch.object(self.ask.subprocess, "Popen") as popen:
+            self.ask.GpuSwap().hand_off()                           # a tab that never chatted leaves no timer
+        popen.assert_not_called()
+
+    def test_the_timer_waits_for_a_reopened_tab_and_then_gives_back(self):
+        swap = self.ask.GpuSwap(idle=600)
+        self.chat(swap)
+        clock = [time.time()]
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:           # a reopened tab chats again: the quiet time starts over
+                self.chat(swap)
+            clock[0] += 300
+        with patch.object(self.ask.time, "sleep", fake_sleep), patch.object(self.ask.time, "time", lambda: clock[0]):
+            self.ask.gpu_timer(idle=600, tick=15)
+        self.assertGreaterEqual(len(sleeps), 2)
+        self.assertEqual(self.ask.gpu_record()["model"], "")
+        self.assertEqual(self.ollama.calls[-1], ("/api/generate", "qwen3.5:9b", -1))
 
     def test_blackhat_chats_dont_keep_the_model_for_a_day(self):
         captured = {}
