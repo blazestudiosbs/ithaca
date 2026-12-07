@@ -31,7 +31,7 @@ case "$cmd" in
   ith-ask)
     key Enter "$ITH_ACCENT2" ask; key "/claude …" "$ITH_ACCENT2" "ask Claude"; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
   ith-blackhat)
-    key Enter "$ITH_ACCENT2" send; key "/big …" "$ITH_ACCENT2" "sub-agents"; key /done "$ITH_ACCENT2" "GPU back"; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
+    key Enter "$ITH_ACCENT2" send; key "/big …" "$ITH_ACCENT2" "sub-agents"; key /project "$ITH_ACCENT2" "code jobs"; key /merge "$ITH_ACCENT2" "bring in"; key /done "$ITH_ACCENT2" "GPU back"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
   lazygit)
     key Space "$ITH_ACCENT2" stage; key c "$ITH_ACCENT2" commit; key P "$ITH_ACCENT2" push; key q "$ITH_ACCENT2" quit ;;
   *)

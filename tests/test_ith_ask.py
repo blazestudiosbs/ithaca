@@ -238,5 +238,119 @@ class SubAgentTests(unittest.TestCase):
         swap.end.assert_called_once()
 
 
+class CodeSubAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.ask = load_ask()
+        self.temp = tempfile.TemporaryDirectory()
+        root = self.temp.name
+        self.projects = os.path.join(root, "projects")
+        self.main = os.path.join(self.projects, "demo")
+        os.makedirs(self.main)
+        for args in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                                                     "--allow-empty", "-m", "start"]):
+            self.ask.git(self.main, *args)
+        self.patches = [patch.object(self.ask, "say", lambda *a, **k: None),
+                        patch.object(self.ask, "JOBS_DIR", os.path.join(root, "jobs")),
+                        patch.object(self.ask, "ASK_DIR", root),
+                        patch.object(self.ask, "LAST_JOB_FILE", os.path.join(root, "last.json")),
+                        patch.object(self.ask, "PROJECT_FILE", os.path.join(root, "project")),
+                        patch.object(self.ask, "projects_dir", lambda: self.projects),
+                        patch.object(self.ask, "make_copy", self.make_copy),
+                        patch.object(self.ask, "open_panel", lambda d: True),
+                        patch.object(self.ask, "system_prompt", lambda: "SYSTEM"),
+                        patch.object(self.ask, "stream_to", lambda m, msgs, on: "combined"),
+                        patch("builtins.print", lambda *a, **k: None)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.temp.cleanup()
+
+    def make_copy(self, project, job_id):
+        folder = os.path.join(self.projects, ".ithaca-worktrees", project, f"blackhat-{job_id}")
+        self.ask.git(self.ask.project_path(project), "worktree", "add", "-q", "-b", f"ithaca/blackhat-{job_id}", folder)
+        return folder, f"ithaca/blackhat-{job_id}"
+
+    def test_the_rules_allow_files_and_tests_ask_for_the_rest_and_never_sudo_or_execute(self):
+        rules = self.ask.permission_rules(["make docs"])
+        self.assertEqual(rules["*"], "ask")
+        self.assertEqual(rules["execute"], "deny")
+        self.assertEqual(rules["external_directory"], "deny")
+        for tool in ("read", "edit", "write"):
+            self.assertEqual(rules[tool], "allow")
+        shell = rules["bash"]
+        self.assertEqual(shell["*"], "ask")
+        self.assertEqual(shell["npm test *"], "allow")
+        self.assertEqual(shell["python3 -m pytest *"], "allow")
+        self.assertEqual(shell["make docs"], "allow")
+        self.assertNotIn("make docs *", shell)            # allowed exactly as written
+        self.assertEqual(shell["sudo *"], "deny")
+        self.assertEqual(list(shell)[-1], "* sudo *")       # the deny comes last, so it wins
+
+    def test_only_plain_single_commands_are_offered(self):
+        self.assertTrue(self.ask.approvable("pip install requests"))
+        for cmd in ("sudo apt install x", "ls && sudo rm -rf /", "rm *.py", "a\nb", ""):
+            self.assertFalse(self.ask.approvable(cmd), cmd)
+
+    def test_projects_are_names_in_the_projects_folder(self):
+        self.assertEqual(self.ask.project_path("demo"), self.main)
+        for bad in ("../etc", "nope", ".ithaca-worktrees", "a/b"):
+            self.assertEqual(self.ask.project_path(bad), "", bad)
+
+    def test_turned_down_commands_are_asked_about_and_the_same_session_carries_on(self):
+        runs = []
+
+        class FakeAgent(self.ask.CodeAgent):
+            def start(agent):
+                runs.append(("start", list(agent.approved)))
+                return True
+
+            def stop(agent):
+                pass
+
+            def run(agent, session, prompt, on_line, limit=0):
+                runs.append(("run", session))
+                with open(os.path.join(agent.folder, f"f{len(runs)}.py"), "w") as fh:
+                    fh.write("x = 1\n")
+                return "did it", (["pip install rich", "sudo reboot"] if len(runs) == 1 else []), False
+
+        steps = [{"title": "Notes", "kind": "text", "task": "plan"}, {"title": "Write code", "kind": "code", "task": "do"}]
+        with patch.object(self.ask, "CodeAgent", FakeAgent), patch("builtins.input", lambda *a: "y"):
+            self.assertEqual(self.ask.run_job("dolphin3:8b", "goal", steps, project="demo"), "combined")
+        self.assertEqual(runs[0], ("run", runs[0][1]))
+        self.assertIn(("start", ["pip install rich"]), runs)              # only the plain command was offered
+        self.assertEqual(runs[0][1], [r for r in runs if r[0] == "run"][1][1])   # same session
+        job = self.ask.last_job()
+        log = self.ask.git(self.main, "log", "--format=%s", job["branch"]).stdout
+        self.assertIn("blackhat: step 2: Write code", log)
+        self.assertEqual(self.ask.git(self.main, "status", "--porcelain").stdout, "")   # the project isn't touched
+
+        open(os.path.join(self.main, "mine.txt"), "w").close()
+        text, ok = self.ask.merge_job(job)
+        self.assertFalse(ok)                                              # never into a project with its own changes
+        os.remove(os.path.join(self.main, "mine.txt"))
+        text, ok = self.ask.merge_job(job)
+        self.assertTrue(ok, text)
+        self.assertTrue(os.path.exists(os.path.join(self.main, "f1.py")))
+        self.assertFalse(os.path.isdir(job["folder"]))
+        self.assertEqual(self.ask.last_job(), {})
+
+    def test_plans_on_a_project_mark_each_step_text_or_code(self):
+        sent = []
+
+        def fake_call(path, body=None, timeout=8):
+            sent.append(body)
+            reply = StreamReply("")
+            reply.plan = json.dumps({"steps": [{"title": "A", "kind": "code", "task": "a"},
+                                               {"title": "B", "kind": "weird", "task": "b"}]})
+            return reply
+        with patch.object(self.ask, "call", fake_call):
+            steps = self.ask.plan_job("dolphin3:8b", "job", "demo")
+        self.assertEqual([s["kind"] for s in steps], ["code", "text"])
+        self.assertEqual(sent[0]["format"], self.ask.CODE_SCHEMA)
+
+
 if __name__ == "__main__":
     unittest.main()

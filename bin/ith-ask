@@ -18,7 +18,16 @@ with its next use.
 Sub-agents (Blackhat): /big <job> has the model split a big job into 2-6 steps; after a yes, each step runs as its
 own sub-agent (a fresh chat that sees the goal, its step and short notes from the steps before), one after the
 other, streamed into a panel on the right of the tab. Then the model puts the results together as the answer.
-Sub-agents only write text: no commands, no files. Jobs are kept in ~/.local/state/ithaca/blackhat/jobs.
+Jobs are kept in ~/.local/state/ithaca/blackhat/jobs.
+
+Code sub-agents: after /project <name>, /big plans each step as text or code. Code steps are done by
+ITHACA_BLACKHAT_CODE_MODEL (default huihui_ai/qwen3-abliterated:8b, a tool-capable uncensored model) in OpenCode,
+inside the job's own copy of the project (git worktree, branch ithaca/blackhat-<job>); each step is a commit there.
+They may read, edit and create files in the copy and run the usual test/build commands. Other commands are turned
+down during the step and asked about after it (allowed ones run exactly as written, once the same sub-agent
+carries on); sudo and OpenCode's JavaScript execute tool never run. A step stops after
+ITHACA_BLACKHAT_STEP_MINUTES (default 20). /merge brings the branch in with the rules of Ithaca's other agents
+(never into a project with its own uncommitted changes; backs out on a conflict); /discard throws it away.
 
 Answers come from your Ollama models (ITHACA_OLLAMA_URL). ITHACA_ASK_MODEL picks the model, else the Local AI
 tab's default. For a harder question, /claude <question> hands it to Claude Code (your Claude plan, no paid
@@ -476,13 +485,26 @@ PLAN_PROMPT = ("Split the user's job into 2 to {n} smaller steps that, done in o
                "goal plus short notes from the steps before. Give each step a short title (under 8 words) and a "
                "clear, self-contained task. Don't add a final 'combine everything' step: that is done afterwards. "
                "Reply with JSON only: {{\"steps\": [{{\"title\": ..., \"task\": ...}}]}}.")
+CODE_SCHEMA = {"type": "object", "required": ["steps"], "properties": {"steps": {"type": "array", "items": {
+    "type": "object", "required": ["title", "kind", "task"],
+    "properties": {"title": {"type": "string"}, "kind": {"type": "string", "enum": ["text", "code"]},
+                   "task": {"type": "string"}}}}}}
+CODE_PLAN_PROMPT = ("Split the user's job on the project {project} into 2 to {n} smaller steps that, done in order, "
+                    "complete it. Each step is done by a separate assistant that sees the overall goal plus short notes "
+                    "from the steps before. A step of kind \"code\" is done by a coding assistant working in a copy of "
+                    "the project: it can read, write and edit files and run the tests. A step of kind \"text\" only "
+                    "writes text (research notes, an explanation, a design). Use \"code\" for anything that changes "
+                    "files. Give each step a short title (under 8 words), its kind and a clear, self-contained task. "
+                    "Don't add a final 'combine everything' step. Reply with JSON only: "
+                    "{{\"steps\": [{{\"title\": ..., \"kind\": \"code\" or \"text\", \"task\": ...}}]}}.")
 
 
-def plan_job(model, goal):
-    """The model's split of a big job into steps (titles and tasks), cleaned and capped."""
-    body = {"model": model, "stream": False, "format": PLAN_SCHEMA, "keep_alive": BLACKHAT_IDLE + 300,
-            "options": {"temperature": 0.2},
-            "messages": [{"role": "system", "content": PLAN_PROMPT.format(n=MAX_STEPS)}, {"role": "user", "content": goal}]}
+def plan_job(model, goal, project=""):
+    """The model's split of a big job into steps (titles, tasks and, with a project, text or code), cleaned and capped."""
+    system = CODE_PLAN_PROMPT.format(n=MAX_STEPS, project=project) if project else PLAN_PROMPT.format(n=MAX_STEPS)
+    body = {"model": model, "stream": False, "format": CODE_SCHEMA if project else PLAN_SCHEMA,
+            "keep_alive": BLACKHAT_IDLE + 300, "options": {"temperature": 0.2},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": goal}]}
     with call("/api/chat", body, timeout=300) as r:
         text = (json.load(r).get("message") or {}).get("content", "")
     try:
@@ -492,8 +514,11 @@ def plan_job(model, goal):
     clean = []
     for step in steps:
         if isinstance(step, dict) and str(step.get("task") or "").strip():
-            clean.append({"title": " ".join(str(step.get("title") or "Step").split())[:60],
-                          "task": str(step["task"]).strip()[:1500]})
+            item = {"title": " ".join(str(step.get("title") or "Step").split())[:60],
+                    "task": str(step["task"]).strip()[:1500]}
+            if project:
+                item["kind"] = "code" if step.get("kind") == "code" else "text"
+            clean.append(item)
     return clean[:MAX_STEPS]
 
 
@@ -574,21 +599,324 @@ def stream_to(model, messages, on_text):
     return reply.strip()
 
 
-def run_job(model, goal, steps, swap=None, budget=20000):
+# ---- code sub-agents (Blackhat /big in a project) ----------------------------------------------------------------
+# A "code" step is done by a tool-capable uncensored model in OpenCode, inside the job's own copy of the project
+# (git worktree, branch ithaca/blackhat-<job>). It may read, edit and create files there and run Ithaca's usual
+# test/build commands; anything else is turned down during the step and asked about afterwards. sudo and OpenCode's
+# JavaScript "execute" tool never run. Each step is its own commit; /merge brings the branch into the project.
+
+CODE_MODEL = os.environ.get("ITHACA_BLACKHAT_CODE_MODEL") or "huihui_ai/qwen3-abliterated:8b"
+STEP_SECONDS = max(60, int(float(os.environ.get("ITHACA_BLACKHAT_STEP_MINUTES") or 20) * 60))
+PROJECT_FILE = os.path.join(ASK_DIR, "project")
+LAST_JOB_FILE = os.path.join(ASK_DIR, "last-code-job.json")
+MAX_ASKS = 5   # commands asked about after one step
+SAFE_COMMANDS = ("python3 -m unittest", "python -m unittest", "python3 -m pytest", "python -m pytest", "pytest",
+                 "npm test", "npm run test", "npm run build", "npm run lint", "python3 test_", "python test_",
+                 "node --test", "go test", "cargo test", "cargo build")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+REFUSED = re.compile(r"permission requested: (?:shell|bash) \((.*)\); auto-rejecting")
+GIT_ID = ["-c", "user.name=Blackhat", "-c", "user.email=blackhat@ithaca.local"]
+
+
+def projects_dir():
+    return os.environ.get("ITHACA_PROJECTS") or os.path.expanduser("~/projects")
+
+
+def project_path(name):
+    """The project's folder, or "" when the name isn't one of the projects."""
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        return ""
+    path = os.path.join(projects_dir(), name)
+    return path if os.path.isdir(path) else ""
+
+
+def current_project():
+    try:
+        with open(PROJECT_FILE, encoding="utf-8") as fh:
+            name = fh.read().strip()
+    except OSError:
+        return ""
+    return name if project_path(name) else ""
+
+
+def set_project(name):
+    os.makedirs(ASK_DIR, exist_ok=True)
+    with open(PROJECT_FILE, "w", encoding="utf-8") as fh:
+        fh.write(name)
+
+
+def has_tools(model):
+    """Whether the model can use tools (OpenCode needs that to touch files)."""
+    try:
+        with call("/api/show", {"model": model}) as r:
+            return "tools" in (json.load(r).get("capabilities") or [])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def git(cwd, *args, timeout=60):
+    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def make_copy(project, job_id):
+    """The job's own copy of the project (worktree + branch), made the same way as Ithaca's other agents.
+    Returns (folder, branch), or ("", "") when the project isn't a git repository with a commit."""
+    agent = f"blackhat-{job_id}"
+    done = subprocess.run(["bash", "-c", '. /opt/ithaca/bin/ith-lib; ith_worktree "$1" "$2"', "_", project, agent],
+                          capture_output=True, text=True, timeout=120)
+    folder = done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
+    if not folder or os.path.realpath(folder) == os.path.realpath(project_path(project)):
+        return "", ""
+    return folder, f"ithaca/{agent}"
+
+
+def permission_rules(approved=()):
+    """OpenCode's rules for a code step: files in the copy yes, the usual tests/builds yes, other commands are
+    turned down (and asked about after the step), sudo and the JavaScript execute tool never."""
+    shell = {"*": "ask"}
+    for cmd in SAFE_COMMANDS:
+        shell[cmd] = "allow"
+        shell[cmd + " *" if not cmd.endswith("_") else cmd + "*"] = "allow"
+    for cmd in approved:
+        shell[cmd] = "allow"   # exactly as the owner allowed it
+    shell["sudo"] = shell["sudo *"] = shell["* sudo *"] = "deny"
+    rules = {"*": "ask", "execute": "deny", "external_directory": "deny", "webfetch": "deny", "websearch": "deny"}
+    for tool in ("read", "edit", "write", "patch", "glob", "grep", "list", "todowrite", "todoread"):
+        rules[tool] = "allow"
+    rules["bash"] = rules["shell"] = shell
+    return rules
+
+
+def approvable(cmd):
+    """A turned-down command the owner may allow as written: one line, no sudo, no wildcard."""
+    return bool(cmd) and "\n" not in cmd and "*" not in cmd and "?" not in cmd and not re.search(r"(^|[\s;&|(])sudo\b", cmd)
+
+
+class CodeAgent:
+    """An OpenCode server for one job, in the job's copy, with the code-step rules."""
+
+    def __init__(self, folder):
+        self.folder, self.proc, self.url, self.approved = folder, None, "", []
+        self.password = os.urandom(18).hex()
+
+    def start(self):
+        import socket
+        self.stop()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        config = {"model": f"ollama/{CODE_MODEL}", "small_model": f"ollama/{CODE_MODEL}", "share": "disabled",
+                  "autoupdate": False, "permission": permission_rules(self.approved)}
+        env = dict(os.environ, OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_SERVER_PASSWORD=self.password)
+        self.proc = subprocess.Popen(["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(port)],
+                                     cwd=self.folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        end = time.time() + 60
+        while time.time() < end:
+            if not select.select([self.proc.stdout], [], [], 1)[0]:
+                if self.proc.poll() is not None:
+                    break
+                continue
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            if "listening" in line:
+                self.url = f"http://127.0.0.1:{port}"
+                threading.Thread(target=lambda: [None for _ in self.proc.stdout], daemon=True).start()
+                return True
+        self.stop()
+        return False
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+                self.proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except Exception:  # noqa: BLE001
+                    pass
+        self.proc, self.url = None, ""
+
+    def run(self, session, prompt, on_line, limit=STEP_SECONDS):
+        """One turn of the step's conversation. Returns (output, turned-down commands, timed out)."""
+        if not self.url and not self.start():
+            raise RuntimeError("OpenCode didn't start")
+        env = dict(os.environ, OPENCODE_PASSWORD=self.password)
+        proc = subprocess.Popen(["opencode", "run", "--server", self.url, "--session", session,
+                                 "-m", f"ollama/{CODE_MODEL}", prompt], cwd=self.folder, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, start_new_session=True)
+        out, refused, end, late = [], [], time.time() + limit, False
+        try:
+            while True:
+                if time.time() > end:
+                    late = True
+                    break
+                if not select.select([proc.stdout], [], [], 1)[0]:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                line = ANSI.sub("", line).rstrip("\n")
+                out.append(line)
+                found = REFUSED.search(line)
+                if found and found.group(1).strip() not in refused:
+                    refused.append(found.group(1).strip())
+                on_line(line + "\n")
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    os.killpg(proc.pid, signal.SIGKILL)
+        return "\n".join(out), refused, late
+
+
+def code_step_prompt(goal, steps, i, notes):
+    lines = [f"Overall goal: {goal}", "", "The plan:"]
+    lines += [f"  {n + 1}. {s['title']}" for n, s in enumerate(steps)]
+    if notes:
+        lines += ["", "Notes from the steps before:"] + [f"- Step {n + 1} ({steps[n]['title']}): {note}" for n, note in notes]
+    lines += ["", f"You are doing step {i + 1}: {steps[i]['title']}.", steps[i]["task"], "",
+              "You work in the current folder, a private copy of the project. Read the code you need, then make the "
+              "changes by editing and creating files. Run the project's tests or build if it has them and fix what "
+              "fails. Some commands are turned down: don't retry them, carry on without them and name them in your "
+              "summary. Don't commit (that is done for you) and don't ask questions: take the most reasonable reading "
+              "and do it. End with a short summary of what you changed and what is left."]
+    return "\n".join(lines)
+
+
+def ask_owner(refused):
+    """After a step: which of the turned-down commands may run, exactly as written."""
+    allowed = []
+    for cmd in refused[:MAX_ASKS]:
+        if not approvable(cmd):
+            say(f"Turned down and not offered: {cmd[:120]}", "ITH_DIM")
+            continue
+        try:
+            answer = input("\001" + fg("ITH_ACCENT", bold=True) + "\002" + f"  The sub-agent wanted to run:  {cmd}\n"
+                           "  Allow it (exactly this)? [y/N] " + "\001" + RESET + "\002").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            break
+        if answer in ("y", "yes"):
+            allowed.append(cmd)
+    if len(refused) > MAX_ASKS:
+        say(f"{len(refused) - MAX_ASKS} more turned-down commands weren't asked about.", "ITH_DIM")
+    return allowed
+
+
+def commit_step(folder, i, title):
+    if not git(folder, "status", "--porcelain").stdout.strip():
+        return ""
+    git(folder, "add", "-A")
+    git(folder, *GIT_ID, "commit", "-q", "-m", f"blackhat: step {i + 1}: {title}")
+    return git(folder, "show", "--stat", "--format=", "HEAD").stdout.strip()
+
+
+def code_step(agent, job, goal, steps, i, notes, on_line):
+    """One code step: a turn in OpenCode, then the owner decides on what was turned down (once), then a commit."""
+    session = f"blackhat-{job.id}-{i + 1}"
+    output, refused, late = agent.run(session, code_step_prompt(goal, steps, i, notes), on_line)
+    allowed = ask_owner(refused) if refused and not late else []
+    if allowed:
+        agent.approved += allowed
+        agent.start()   # the rules are read when the server starts
+        job.emit(t="text", s=f"\n(allowed by you: {'; '.join(allowed)})\n")
+        more, _, late = agent.run(session, "You may now run exactly these commands: " + "; ".join(allowed)
+                                  + ". Run them, finish the step, and end with your summary.", on_line)
+        output += "\n" + more
+    stat = commit_step(agent.folder, i, steps[i]["title"])
+    tail = output[-NOTE_CHARS:].strip()
+    if late:
+        tail += f"\n(stopped after {STEP_SECONDS // 60} minutes)"
+    return (f"Files changed:\n{stat}\n\n" if stat else "No files changed.\n\n") + tail
+
+
+def save_last_job(record):
+    os.makedirs(ASK_DIR, exist_ok=True)
+    with open(LAST_JOB_FILE, "w", encoding="utf-8") as fh:
+        json.dump(record, fh)
+
+
+def last_job():
+    try:
+        with open(LAST_JOB_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def merge_job(record):
+    """/merge: the same rules as Ithaca's other agents. Returns what to tell the owner and whether it worked."""
+    main, folder, branch = project_path(record.get("project", "")), record.get("folder", ""), record.get("branch", "")
+    if not main or not branch.startswith("ithaca/blackhat-"):
+        return "There's no code job to merge.", False
+    if os.path.isdir(folder) and git(folder, "status", "--porcelain").stdout.strip():
+        git(folder, "add", "-A")
+        git(folder, *GIT_ID, "commit", "-q", "-m", "blackhat: open changes")
+    target = git(main, "branch", "--show-current").stdout.strip()
+    if not target:
+        return f"{record['project']} isn't on a branch right now (detached HEAD), so I won't merge into it.", False
+    if not git(main, "log", "--oneline", f"{target}..{branch}").stdout.strip():
+        return f"Nothing new: {target} already has all of the job's work.", False
+    if git(main, "status", "--porcelain").stdout.strip():
+        return (f"{record['project']} has uncommitted changes of its own, so I didn't merge. Commit or stash them, "
+                "then /merge again."), False
+    if git(main, "merge", "-q", "--no-ff", branch, "-m", f"Merge Blackhat's work ({branch})").returncode != 0:
+        git(main, "merge", "--abort")
+        return f"That would conflict with {target}, so I backed out; nothing changed.", False
+    remove_copy(record)
+    return f"Merged {branch} into {target} in {record['project']}.", True
+
+
+def remove_copy(record, delete_branch=False):
+    main, folder, branch = project_path(record.get("project", "")), record.get("folder", ""), record.get("branch", "")
+    if main and folder and os.path.isdir(folder):
+        git(main, "worktree", "remove", "--force", folder)
+    if main and delete_branch and branch.startswith("ithaca/blackhat-"):
+        git(main, "branch", "-D", branch)
+    try:
+        os.remove(LAST_JOB_FILE)
+    except OSError:
+        pass
+
+
+def run_job(model, goal, steps, swap=None, budget=20000, project=""):
     """Each step as its own sub-agent, in order, streamed to the panel; then the combined answer streams here.
-    Returns the answer ("" if stopped or nothing came back)."""
+    Text steps are written by the chat model; code steps (only with a project) work in OpenCode in the job's own
+    copy of it. Returns the answer ("" if stopped or nothing came back)."""
     job = JobLog(goal, steps)
+    agent, copy = None, {}
+    if any(s.get("kind") == "code" for s in steps):
+        folder, branch = make_copy(project, job.id)
+        if not folder:
+            say(f"{project} isn't a git repository with a commit, so code steps can't get their own copy. "
+                "Not run.", "ITH_AMBER")
+            job.finish("failed")
+            return ""
+        agent = CodeAgent(folder)
+        copy = {"project": project, "folder": folder, "branch": branch, "job": job.id}
+        save_last_job(copy)
+        job.record["copy"] = copy
+        job.save()
     panel = open_panel(job.dir)
     if panel:
         say("Sub-agents are working in the panel on the right. Ctrl+C stops the job.", "ITH_DIM")
     notes, results = [], []
     try:
         for i, step in enumerate(steps):
+            coding = step.get("kind") == "code" and agent is not None
             if swap:
-                swap.begin(model)     # keeps the GPU (and its quiet-time clock) for the whole job
+                swap.begin(CODE_MODEL if coding else model)   # keeps the GPU (and its quiet-time clock) for the job
             job.record["steps"][i]["status"] = "running"
             job.save()
-            job.emit(t="step", i=i, n=len(steps), title=step["title"])
+            job.emit(t="step", i=i, n=len(steps), title=step["title"] + ("  [code]" if coding else ""))
             say(f"● {i + 1}/{len(steps)} {step['title']}…", "ITH_ACCENT2")
             out = None if panel else Renderer()
             prompt = [{"role": "system", "content": system_prompt()}, {"role": "user", "content": step_prompt(goal, steps, i, notes)}]
@@ -597,17 +925,24 @@ def run_job(model, goal, steps, swap=None, budget=20000):
                 job.emit(t="text", s=piece)
                 if out:
                     out.feed(piece)
-            result = stream_to(model, prompt, on_text)
+            if coding:   # questions about turned-down commands may come here, under the "●" line
+                result = code_step(agent, job, goal, steps, i, notes, on_text)
+            else:
+                result = stream_to(model, prompt, on_text)
             if out:
                 out.end()
             job.record["steps"][i].update(status="done" if result else "empty", result=result)
             job.save()
             job.emit(t="stepdone", i=i, ok=bool(result))
-            if panel:   # the "●" line is right above: replace it
+            if panel and not coding:   # the "●" line is right above: replace it
                 print("\033[1A\r\033[K", end="")
             say(f"{'✓' if result else '·'} {i + 1}/{len(steps)} {step['title']}", "ITH_GREEN" if result else "ITH_AMBER")
             results.append((step["title"], result))
             notes.append((i, (result[:NOTE_CHARS] + "…") if len(result) > NOTE_CHARS else result))
+        if agent:
+            agent.stop()
+            if swap:
+                swap.begin(model)   # the chat model writes the answer
         job.emit(t="combine")
         say("Putting it together…", "ITH_DIM")
         print()
@@ -619,6 +954,9 @@ def run_job(model, goal, steps, swap=None, budget=20000):
             "well-organised answer to the goal. Keep everything useful, remove repetition, fix contradictions."}],
             lambda piece: (out.feed(piece), job.emit(t="text", s=piece)))
         out.end()
+        if copy:
+            say(f"The code is on branch {copy['branch']} (in its own copy of {project}); your project isn't "
+                "touched. /merge brings it in, /discard throws it away.", "ITH_ACCENT2")
         job.record["answer"] = answer
         job.finish("done")
         return answer
@@ -632,6 +970,8 @@ def run_job(model, goal, steps, swap=None, budget=20000):
         job.finish("failed")
         return ""
     finally:
+        if agent:
+            agent.stop()
         if swap:
             swap.end()
 
@@ -725,6 +1065,8 @@ BLACKHAT_HELP = f"""Type a message and press Enter. Your conversation carries on
   /model [name]     show or switch the model (uncensored ones are picked by default)
   /pull [name]      download a model ({BLACKHAT_PULL} if no name; check it fits the GPU first)
   /big <job>        split a big job into steps, each done by its own sub-agent (shown on the right)
+  /project [name]   pick a project: /big can then change its code, in its own copy (none = text only)
+  /merge            bring the last code job's branch into the project (/discard throws it away)
   /done             give the GPU back to {MAIN_MODEL} now
   /quit             close this tab (Alt+7 opens it again)
 While you chat, the uncensored model has the GPU. {MAIN_MODEL} goes back on it after
@@ -775,6 +1117,8 @@ def chat(swap):
     if BLACKHAT:
         say(fg("ITH_ACCENT", bold=True) + "▓▒░  Blackhat" + RESET + fg("ITH_MUTED") + "  uncensored, private, on your home models")
         say("Nothing here goes to Claude or the cloud · /help", "ITH_DIM")
+        if current_project():
+            say(f"Project: {current_project()} (/big can change its code in its own copy)", "ITH_DIM")
     else:
         say(fg("ITH_ACCENT", bold=True) + "◕‿◕  Ask anything" + RESET + fg("ITH_MUTED") + "  free, on your home models")
         say("/claude <question> for a harder one · /help", "ITH_DIM")
@@ -807,6 +1151,38 @@ def chat(swap):
             archive(messages)
             messages = []
             say("New conversation.", "ITH_DIM")
+            continue
+        if BLACKHAT and (q == "/project" or q.startswith("/project ")):
+            name = q[len("/project"):].strip()
+            if name in ("none", "off"):
+                set_project("")
+                say("No project: /big jobs only write text.", "ITH_DIM")
+            elif name and project_path(name):
+                set_project(name)
+                say(f"Project: {name}. /big jobs can now change its code, in their own copy (branch "
+                    "ithaca/blackhat-<job>); /merge brings the work in.", "ITH_DIM")
+            elif name:
+                say(f"No project called {name} in {projects_dir()}.", "ITH_AMBER")
+            else:
+                say("Project: " + (current_project() or "none (/project <name> picks one)"), "ITH_DIM")
+            continue
+        if BLACKHAT and q in ("/merge", "/discard"):
+            record = last_job()
+            if not record:
+                say("There's no code job waiting.", "ITH_DIM")
+            elif q == "/merge":
+                text, ok = merge_job(record)
+                say(text, "ITH_GREEN" if ok else "ITH_AMBER")
+            else:
+                try:
+                    sure = input(f"  Throw away the work on {record.get('branch')}? [y/N] ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    sure = ""
+                if sure in ("y", "yes"):
+                    remove_copy(record, delete_branch=True)
+                    say("Thrown away.", "ITH_DIM")
+                else:
+                    say("Kept.", "ITH_DIM")
             continue
         if q.startswith("/claude") and BLACKHAT:
             say("Blackhat never hands anything to Claude. Use the Ask tab (Alt+6) for that.", "ITH_AMBER")
@@ -866,7 +1242,7 @@ def chat(swap):
             if not goal:
                 say("Describe the job after /big, e.g.  /big write a 5-part short story about a heist", "ITH_DIM")
                 continue
-            reply = big_job(model, goal, swap, budget)
+            reply = big_job(model, goal, swap, budget, current_project())
             if reply:
                 messages += [{"role": "user", "content": goal}, {"role": "assistant", "content": reply}]
                 save(messages)
@@ -891,13 +1267,17 @@ def chat(swap):
         print()
 
 
-def big_job(model, goal, swap, budget):
+def big_job(model, goal, swap, budget, project=""):
     """/big: plan, show the steps, and run them after a yes."""
+    if project and last_job().get("project"):
+        say(f"The last code job (branch {last_job().get('branch')}) is still waiting: /merge or /discard it first.",
+            "ITH_AMBER")
+        return ""
     if swap:
         swap.begin(model)
-    say("Splitting it into steps…", "ITH_DIM")
+    say(f"Splitting it into steps (project {project})…" if project else "Splitting it into steps…", "ITH_DIM")
     try:
-        steps = plan_job(model, goal)
+        steps = plan_job(model, goal, project)
     except KeyboardInterrupt:
         say("(stopped)", "ITH_DIM")
         steps = None
@@ -912,8 +1292,13 @@ def big_job(model, goal, swap, budget):
     if len(steps) < 2:
         say("That doesn't split into steps: ask it as a normal message instead.", "ITH_AMBER")
         return ""
+    if any(s.get("kind") == "code" for s in steps) and not has_tools(CODE_MODEL):
+        say(f"Code steps need {CODE_MODEL}, which isn't installed (or can't use tools). /pull {CODE_MODEL} gets it "
+            "(5 GB).", "ITH_AMBER")
+        return ""
     for n, step in enumerate(steps):
-        say(f"{n + 1}. {step['title']}", "ITH_ACCENT2")
+        tag = "  [code]" if step.get("kind") == "code" else ""
+        say(f"{n + 1}. {step['title']}{tag}", "ITH_ACCENT2")
         say(f"   {step['task'][:200]}", "ITH_DIM")
     try:
         answer = input("\001" + fg("ITH_ACCENT", bold=True) + "\002" + f"  Run these {len(steps)} sub-agents? [y/N] "
@@ -925,7 +1310,7 @@ def big_job(model, goal, swap, budget):
         say("Not run.", "ITH_DIM")
         return ""
     print()
-    return run_job(model, goal, steps, swap, budget)
+    return run_job(model, goal, steps, swap, budget, project)
 
 
 if __name__ == "__main__":
