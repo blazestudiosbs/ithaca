@@ -2,6 +2,11 @@
 """The Ask tab: a general-purpose assistant you can ask anything, on your own home models (free).
 
   ith-ask            chat (continues the last conversation; /new starts fresh)
+  ith-ask --blackhat the Blackhat tab: the same chat on an uncensored home model, kept apart from Ask
+
+Blackhat uses ITHACA_BLACKHAT_MODEL, else the first installed model whose name says dolphin, uncensored or
+abliterated; /pull downloads one (dolphin3:8b by default, 4.9 GB, fits an 8 GB GPU). It never hands anything to
+Claude and leaves out the home facts. Its conversations are kept in ~/.local/state/ithaca/blackhat.
 
 Answers come from your Ollama models (ITHACA_OLLAMA_URL). ITHACA_ASK_MODEL picks the model, else the Local AI
 tab's default. For a harder question, /claude <question> hands it to Claude Code (your Claude plan, no paid
@@ -23,7 +28,10 @@ from datetime import datetime
 
 URL = os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ithaca")
-ASK_DIR = os.path.join(STATE, "ask")
+BLACKHAT = "--blackhat" in sys.argv[1:] or os.environ.get("ITH_ASK_MODE") == "blackhat"
+ASK_DIR = os.path.join(STATE, "blackhat" if BLACKHAT else "ask")
+UNCENSORED = ("dolphin", "uncensored", "abliterated")
+BLACKHAT_PULL = "dolphin3:8b"   # Dolphin 3.0 (Llama 3.1 8B), 4.9 GB: fits the laptop's 8 GB GPU
 # The never-hand-over-to-Claude switch (ith-local-only): while the file exists, /claude is refused.
 LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ithaca", "local-only")
 CURRENT = os.path.join(ASK_DIR, "current.json")
@@ -97,6 +105,13 @@ def home_facts():
 
 
 def system_prompt():
+    if BLACKHAT:
+        now = datetime.now().strftime("%A %B %-d %Y, %-I:%M %p")
+        return ("You are an uncensored assistant running privately on the user's own computer, inside Ithaca's "
+                "Blackhat tab. Answer directly and frankly, without lecturing, moralising or adding disclaimers. Be "
+                "plain-spoken and lead with the answer; say so when you are unsure rather than guessing. Use short "
+                "paragraphs or lists; avoid tables wider than 70 characters. You cannot browse the web or see files.\n"
+                f"It is now {now}.")
     name = os.environ.get("ITHACA_NAME", "").strip()
     now = datetime.now().strftime("%A %B %-d %Y, %-I:%M %p")
     text = (
@@ -130,6 +145,11 @@ def list_models():
 
 
 def default_model(models):
+    if BLACKHAT:   # only an uncensored model: never quietly falls back to an ordinary one
+        chosen = os.environ.get("ITHACA_BLACKHAT_MODEL", "")
+        if chosen in models:
+            return chosen
+        return next((m for m in models if any(k in m.lower() for k in UNCENSORED)), "")
     wanted = [os.environ.get("ITHACA_ASK_MODEL", ""), os.environ.get("ITHACA_LOCAL_MODEL", "")]
     try:
         with open(os.path.expanduser("~/.config/opencode/opencode.json"), encoding="utf-8") as fh:
@@ -270,6 +290,35 @@ def ask_claude(question, messages):
     return done.stdout.strip()
 
 
+def pull(name):
+    """Download a model onto the machine running Ollama, showing progress (Ctrl+C stops waiting)."""
+    say(f"Downloading {name}… (Ctrl+C stops)", "ITH_DIM")
+    last = ""
+    try:
+        with call("/api/pull", {"model": name, "stream": True}, timeout=3600) as r:
+            for raw in r:
+                chunk = json.loads(raw or b"{}")
+                if chunk.get("error"):
+                    say(f"Couldn't download {name}: {chunk['error'][:200]}", "ITH_AMBER")
+                    return False
+                status = chunk.get("status", "")
+                if chunk.get("total"):
+                    status += f" {100 * (chunk.get('completed') or 0) // chunk['total']}%"
+                if status != last:
+                    print("\r\033[K" + fg("ITH_DIM") + "  " + status[:70] + RESET, end="", flush=True)
+                    last = status
+        print()
+        say(f"{name} is ready.", "ITH_GREEN")
+        return True
+    except KeyboardInterrupt:
+        print()
+        say("(stopped waiting; Ollama may carry on downloading)", "ITH_DIM")
+    except Exception as exc:  # noqa: BLE001
+        print()
+        say(f"Couldn't download {name} ({type(exc).__name__}).", "ITH_AMBER")
+    return False
+
+
 # ---- input --------------------------------------------------------------------------------------------------
 
 def read_question():
@@ -285,6 +334,13 @@ def read_question():
     return "\n".join(lines).strip()
 
 
+BLACKHAT_HELP = f"""Type a message and press Enter. Your conversation carries on until you start a new one.
+  /new              start a new conversation (the old one is kept)
+  /model [name]     show or switch the model (uncensored ones are picked by default)
+  /pull [name]      download a model ({BLACKHAT_PULL} if no name; check it fits the GPU first)
+  /quit             close this tab (Alt+7 opens it again)
+This tab stays on your home machines: it never hands anything to Claude."""
+
 HELP = """Type a question and press Enter. Your conversation carries on until you start a new one.
   /new              start a new conversation (the old one is kept)
   /claude <q>       ask Claude instead (your Claude plan; it can search the web)
@@ -297,8 +353,12 @@ def main():
     messages = load()
     model, budget = "", 20000
     print()
-    say(fg("ITH_ACCENT", bold=True) + "◕‿◕  Ask anything" + RESET + fg("ITH_MUTED") + "  free, on your home models")
-    say("/claude <question> for a harder one · /help", "ITH_DIM")
+    if BLACKHAT:
+        say(fg("ITH_ACCENT", bold=True) + "▓▒░  Blackhat" + RESET + fg("ITH_MUTED") + "  uncensored, private, on your home models")
+        say("Nothing here goes to Claude or the cloud · /help", "ITH_DIM")
+    else:
+        say(fg("ITH_ACCENT", bold=True) + "◕‿◕  Ask anything" + RESET + fg("ITH_MUTED") + "  free, on your home models")
+        say("/claude <question> for a harder one · /help", "ITH_DIM")
     if messages:
         say(f"Continuing your last conversation ({len(messages) // 2} questions). /new starts fresh.", "ITH_DIM")
     print()
@@ -317,13 +377,16 @@ def main():
         if q in ("/quit", "/exit"):
             return
         if q in ("/help", "?"):
-            for line in HELP.splitlines():
+            for line in (BLACKHAT_HELP if BLACKHAT else HELP).splitlines():
                 say(line)
             continue
         if q == "/new":
             archive(messages)
             messages = []
             say("New conversation.", "ITH_DIM")
+            continue
+        if q.startswith("/claude") and BLACKHAT:
+            say("Blackhat never hands anything to Claude. Use the Ask tab (Alt+6) for that.", "ITH_AMBER")
             continue
         if q.startswith("/claude"):
             question = q[len("/claude"):].strip()
@@ -338,26 +401,39 @@ def main():
             print()
             continue
         if not URL:
-            say("No home models are set up (ITHACA_OLLAMA_URL). Use /claude <question> instead.", "ITH_AMBER")
+            say("No home models are set up (ITHACA_OLLAMA_URL)." + ("" if BLACKHAT else " Use /claude <question> instead."), "ITH_AMBER")
             continue
         try:
             models = list_models()
         except Exception:  # noqa: BLE001  laptop asleep, network down
             say(f"Your home models aren't answering ({URL}); the machine running them may be asleep.", "ITH_AMBER")
-            say("Try again in a bit, or use /claude <question>.", "ITH_DIM")
+            say("Try again in a bit" + ("." if BLACKHAT else ", or use /claude <question>."), "ITH_DIM")
+            continue
+        if q.startswith("/pull") and BLACKHAT:
+            name = q[len("/pull"):].strip() or BLACKHAT_PULL
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?", name):
+                say("That isn't a model name (e.g. dolphin3:8b).", "ITH_AMBER")
+            elif pull(name):
+                os.environ["ITHACA_BLACKHAT_MODEL"] = name
+                model = ""
             continue
         if q.startswith("/model"):
             name = q[len("/model"):].strip()
             if name in models:
-                os.environ["ITHACA_ASK_MODEL"] = name
+                os.environ["ITHACA_BLACKHAT_MODEL" if BLACKHAT else "ITHACA_ASK_MODEL"] = name
                 model = ""
             elif name:
                 say(f"No model called {name}.", "ITH_AMBER")
             say("Models: " + ", ".join(models), "ITH_DIM")
-            say("Using: " + (os.environ.get("ITHACA_ASK_MODEL") or default_model(models)), "ITH_DIM")
+            using = default_model(models) if BLACKHAT else os.environ.get("ITHACA_ASK_MODEL") or default_model(models)
+            say("Using: " + (using or "(none yet: /pull gets one)"), "ITH_DIM")
             continue
         if not model or model not in models:
             model = default_model(models)
+            if not model and BLACKHAT:
+                say("No uncensored model is installed yet. Type /pull to download " + BLACKHAT_PULL
+                    + " (4.9 GB), or /model <name> to use one you have.", "ITH_AMBER")
+                continue
             if not model:
                 say("Ollama has no chat models yet.", "ITH_AMBER")
                 continue
@@ -367,7 +443,7 @@ def main():
         try:
             reply = ask_local(model, messages, budget)
         except Exception as exc:  # noqa: BLE001
-            say(f"The model didn't answer ({type(exc).__name__}). Try again, or /claude <question>.", "ITH_AMBER")
+            say(f"The model didn't answer ({type(exc).__name__}). Try again" + ("." if BLACKHAT else ", or /claude <question>."), "ITH_AMBER")
             reply = ""
         if reply:
             messages.append({"role": "assistant", "content": reply})

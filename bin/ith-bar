@@ -38,7 +38,7 @@ if [ "$what" = tabs ]; then
   elif [ "${gstate[claude]}" = working ] || [ "${gstate[local]}" = working ]; then face="◕‿◕"; fi
   out="#[bg=$ITH_ACCENT,fg=$ITH_BG,bold] $face $([ $narrow = 1 ] || echo "$ITH_SESSION ")#[default]"
   n=0
-  for t in claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask; do
+  for t in claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask blackhat:Blackhat; do
     n=$((n + 1)); g="${t%%:*}"; label="${t#*:}"
     mark=""; case "$g" in claude|local) [ "${gstate[$g]}" != idle ] && mark=" $(dot "${gstate[$g]}")";; esac
     [ $narrow = 1 ] && label=""
@@ -84,7 +84,7 @@ if [ "$what" = buttons ]; then
       out+="$(btn "pick:$curgroup" "$ITH_CYAN" "+ Project")$(btn act:prev "$ITH_DIM" "◀")$(btn act:next "$ITH_DIM" "▶")"
       if [ "$curgroup" = claude ]; then out+="$(btn send:Escape "$ITH_ACCENT2" "Esc")$(btn send:BTab "$ITH_ACCENT2" "⇧Tab")"
       else out+="$(btn send:Tab "$ITH_ACCENT2" "Plan/Build")$(btn send:Escape "$ITH_ACCENT2" "Esc")"; fi ;;
-    ask) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn type:/new "$ITH_ACCENT2" "New chat")" ;;
+    ask|blackhat) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn type:/new "$ITH_ACCENT2" "New chat")" ;;
     *)   out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn tab:ask "$ITH_ACCENT2" "Ask")" ;;
   esac
   printf '%s' "$out"
@@ -111,6 +111,7 @@ case "$curgroup" in
   sidecar) out+="#[fg=$ITH_DIM]Sidecar: diffs, files and sessions for the project you're working on. Alt+P → Ctrl+S shows another project here." ;;
   agents)  out+="#[fg=$ITH_DIM]abtop: every agent with its tokens, context and processes. Enter jumps to one." ;;
   ask)     out+="#[fg=$ITH_DIM]Ask anything, free on your home models. /claude <question> hands a hard one to Claude." ;;
+  blackhat) out+="#[fg=$ITH_DIM]Blackhat: an uncensored model on your home machines. Private: nothing goes to Claude or the cloud. /pull gets one." ;;
   *)       out+="#[fg=$ITH_DIM]Your shell. Alt+P opens a project in an agent; Alt+K does anything else." ;;
 esac
 printf '%s' "$out"

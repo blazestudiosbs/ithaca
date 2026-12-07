@@ -18,7 +18,7 @@ always
 printf '#[fg=%s]│  ' "$ITH_LINE"
 # Agent tabs always show their agent's keys (after a restart the agent runs under a small launcher, so the
 # program in front can read as "bash"); other tabs go by the program in front.
-case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; ask) cmd=ith-ask ;; esac
+case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; ask) cmd=ith-ask ;; blackhat) cmd=ith-blackhat ;; esac
 case "$cmd" in
   claude|node)
     key Esc "$ITH_ACCENT2" stop; key "Shift Tab" "$ITH_ACCENT2" "auto-accept"; key /resume "$ITH_ACCENT2" "old chats"; key "?" "$ITH_ACCENT2" help ;;
@@ -30,6 +30,8 @@ case "$cmd" in
     key "↑ ↓" "$ITH_ACCENT2" select; key Enter "$ITH_ACCENT2" "jump to it"; key x "$ITH_ACCENT2" stop; key X "$ITH_ACCENT2" "free ports" ;;
   ith-ask)
     key Enter "$ITH_ACCENT2" ask; key "/claude …" "$ITH_ACCENT2" "ask Claude"; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
+  ith-blackhat)
+    key Enter "$ITH_ACCENT2" send; key /model "$ITH_ACCENT2" model; key /pull "$ITH_ACCENT2" "get a model"; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
   lazygit)
     key Space "$ITH_ACCENT2" stage; key c "$ITH_ACCENT2" commit; key P "$ITH_ACCENT2" push; key q "$ITH_ACCENT2" quit ;;
   *)

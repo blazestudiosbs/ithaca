@@ -11,6 +11,7 @@ Watch all agents (abtop)	ith-go tab agents
 Claude usage (5-hour, weekly and monthly limits)	clear; /opt/ithaca/bin/ith-usage; read -rsn1 -p 'Press any key'
 Go to the shell	ith-go tab shell
 Ask a question (general assistant)	ith-go tab ask
+Blackhat: chat with an uncensored home model	ith-go tab blackhat
 Next project in this tab	ith-go cycle 1
 Previous project in this tab	ith-go cycle -1
 Bring this agent's work into the project	ith-merge in

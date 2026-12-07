@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared helpers for the ithaca scripts. Sourced, not run.
 #
-# Windows carry two tmux options: @ith_group (claude, local, sidecar, agents, shell) and, for agents, @ith_proj
+# Windows carry two tmux options: @ith_group (claude, local, sidecar, agents, shell, ask, blackhat) and, for agents, @ith_proj
 # (the project folder's name). Tabs in the top bar are groups; the chips under them are the windows in a group.
 
 # Settings from the container's environment (SSH sessions start without them).

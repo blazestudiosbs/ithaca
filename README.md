@@ -33,6 +33,7 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
 | **4 Agents** | [abtop](https://github.com/graykode/abtop): every agent with its tokens, context, processes and ports. Enter jumps to one. |
 | **5 Shell** | zsh with a two-line [Starship](https://starship.rs) prompt, fzf, zoxide, eza, bat, [lazygit](https://github.com/jesseduffield/lazygit) and btop. |
 | **6 Ask** | A general-purpose assistant for any question, free on your home models (it knows the status feed's facts). `/claude <question>` hands a harder one to Claude Code, which can search the web but can't run commands or change files from there. `/new` starts a fresh conversation. |
+| **7 Blackhat** | The same chat on an uncensored model on your home machines, kept apart from Ask. It uses `ITHACA_BLACKHAT_MODEL`, else the first installed model named dolphin, uncensored or abliterated; it never falls back to an ordinary model. `/pull` downloads one (`dolphin3:8b` by default, 4.9 GB, fits an 8 GB GPU) and `/model` switches. It never hands anything to Claude, leaves out the home facts, and keeps its conversations in `~/.local/state/ithaca/blackhat`. |
 
 - **Local-first Claude**: with `ITHACA_OLLAMA_URL` set, the Claude tab keeps Claude Code's whole screen but its
   model calls go to `ith-router` on the same machine, which answers each one with your home models (the small one
@@ -81,7 +82,7 @@ Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's sett
 | Keys | Does |
 | --- | --- |
 | Alt+K | the command palette: type what you want to do |
-| Alt+1 … Alt+6 | tabs (or click / tap them) |
+| Alt+1 … Alt+7 | tabs (or click / tap them) |
 | Alt+P | project picker. Enter opens in this tab, Ctrl+O in Claude, Ctrl+L in Local AI, Ctrl+S in Sidecar |
 | Alt+← / Alt+→ | previous / next project in this tab (or click a project) |
 | Alt+/ | hide or show the shortcut bar |
