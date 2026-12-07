@@ -69,6 +69,8 @@ cfg["enabled_providers"] = ["ollama"]
 cfg["disabled_providers"] = sorted(set(cfg.get("disabled_providers", [])) | {"opencode"})
 cfg["model"] = f"ollama/{default}"
 cfg["small_model"] = f"ollama/{small}"
+rules = "/opt/ithaca/config/opencode/QWEN.md"   # the owner's working rules for the home models
+cfg["instructions"] = [i for i in cfg.get("instructions", []) if not i.endswith("/QWEN.md")] + ([rules] if os.path.exists(rules) else [])
 cfg.setdefault("provider", {})["ollama"] = {
     "npm": "@ai-sdk/openai-compatible", "name": "Home models",
     "options": {"baseURL": f"{url}/v1"}, "models": models,

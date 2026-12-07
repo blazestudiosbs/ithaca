@@ -207,5 +207,31 @@ class HandoffTool(unittest.TestCase):
             self.assertEqual(handoff.pick_model({}, {}), "sonnet")
 
 
+class ModelRules(unittest.TestCase):
+    """The owner's QWEN.md rules go to the home models only, counted before the size check."""
+
+    def test_the_main_model_gets_the_rules_after_claude_codes_prompt(self):
+        body = {"model": "claude-opus", "system": [{"type": "text", "text": "Claude Code"}], "messages": []}
+        router.with_rules(body, "RULES")
+        self.assertEqual([b["text"] for b in body["system"]], ["Claude Code", "RULES"])
+        body = {"model": "claude-opus", "system": "Claude Code", "messages": []}
+        router.with_rules(body, "RULES")
+        self.assertEqual(body["system"], "Claude Code\n\nRULES")
+
+    def test_background_requests_and_a_missing_file_add_nothing(self):
+        body = {"model": "claude-haiku", "system": "titles", "messages": []}
+        router.with_rules(body, "RULES")
+        self.assertEqual(body["system"], "titles")
+        body = {"model": "claude-opus", "system": "x", "messages": []}
+        router.with_rules(body, "")
+        self.assertEqual(body["system"], "x")
+        with patch.object(router, "RULES_FILE", "/nonexistent/QWEN.md"):
+            self.assertEqual(router.model_rules(), "")
+
+    def test_the_repo_rules_are_what_the_container_reads(self):
+        self.assertTrue((BIN.parent / "config" / "opencode" / "QWEN.md").read_text().startswith("# QWEN.md"))
+        self.assertEqual(router.RULES_FILE, "/opt/ithaca/config/opencode/QWEN.md")
+
+
 if __name__ == "__main__":
     unittest.main()

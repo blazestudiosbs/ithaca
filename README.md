@@ -124,6 +124,10 @@ Optional:
 - **Your own models**: set `ITHACA_OLLAMA_URL` to an Ollama server. The Claude tab then works local-first, and
   Local AI, `/local` and Ask use only those models (OpenCode's hosted models are switched off). `ITHACA_MAIN_MODEL` (default `qwen3.5:9b`), `ITHACA_SMALL_MODEL`
   (`qwen2.5-coder:3b`) and `ITHACA_LOCAL_CONTEXT` (`24576`, the main model's `num_ctx`) tune the router.
+  The home models also get working rules for coding (`config/opencode/QWEN.md`: read before editing, small diffs, stop
+  after three identical failures, done means checked, no secrets or destructive commands). Local AI and Blackhat's code
+  steps list it in OpenCode's `instructions`; the router adds it to what it sends the main home model, never to Claude.
+  `ITHACA_MODEL_RULES` points the router at another file.
 - **Slack pings**: put a Slack incoming-webhook URL in `data/etc/slack_webhook`. It's read from that private file
   and never shown or logged.
 - **A status feed from your own dashboard**: set `ITHACA_STATUS_URL` to a URL that returns

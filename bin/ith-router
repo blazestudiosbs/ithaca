@@ -48,6 +48,16 @@ LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expa
 LOCAL_ONLY_NOTE = ("Local-only mode is on: the hand_to_claude tool is switched off, so do the work yourself with the "
                    "home model. If the job is beyond you, say so plainly and stop.")
 TRIMMED = "[older output removed so the conversation fits the local model]"
+# The owner's working rules for the home (qwen) models; added only to what goes to them, never to Claude.
+RULES_FILE = os.environ.get("ITHACA_MODEL_RULES", "/opt/ithaca/config/opencode/QWEN.md")
+
+
+def model_rules() -> str:
+    try:
+        with open(RULES_FILE, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
 CHARS_PER_TOKEN = 4.0   # measured: a 50,929-character request was 12,003 tokens to the home model
 
 _log_lock = threading.Lock()
@@ -263,6 +273,18 @@ def stay_local(decision: dict) -> dict:
     return {"route": "main", "reason": reason + "; local-only mode is on, so the home model carries on"}
 
 
+def with_rules(body: dict, rules: str) -> None:
+    """The home model's working rules, after Claude Code's own system prompt (not for background requests)."""
+    requested = str(body.get("model", ""))
+    if not rules or "small" in requested or "haiku" in requested:
+        return
+    system = body.get("system")
+    if isinstance(system, list):
+        system.append({"type": "text", "text": rules})
+    else:
+        body["system"] = ((system + "\n\n") if system else "") + rules
+
+
 def without_handoff(body: dict) -> None:
     """Local-only mode: the model can't call hand_to_claude, and is told why."""
     body["tools"] = [t for t in body.get("tools") or [] if t.get("name") != HANDOFF_TOOL]
@@ -322,6 +344,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"input_tokens": estimate_tokens(body)})
         if path != "/v1/messages":
             return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "not here"}})
+        with_rules(body, model_rules())   # first, so the size check and trimming count them
         size = estimate_tokens(body)
         if os.environ.get("ITHACA_ROUTER_DUMP"):
             with open(os.environ["ITHACA_ROUTER_DUMP"], "a", encoding="utf-8") as fh:   # debugging only
