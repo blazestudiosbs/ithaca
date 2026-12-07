@@ -8,6 +8,12 @@ Blackhat uses ITHACA_BLACKHAT_MODEL, else the first installed model whose name s
 abliterated; /pull downloads one (dolphin3:8b by default, 4.9 GB, fits an 8 GB GPU). It never hands anything to
 Claude and leaves out the home facts. Its conversations are kept in ~/.local/state/ithaca/blackhat.
 
+The GPU swap: the home GPU normally keeps the main model (ITHACA_MAIN_MODEL, default qwen3.5:9b) loaded for good.
+Blackhat's first message takes it off the GPU and loads the uncensored model; once Blackhat is done (idle for
+ITHACA_BLACKHAT_IDLE_MINUTES, default 10, or the tab is closed) the uncensored model is unloaded and the main
+model is loaded back to stay. If the tab is killed outright, Ollama still drops the uncensored model after the
+idle time, and the main model comes back with its next use.
+
 Answers come from your Ollama models (ITHACA_OLLAMA_URL). ITHACA_ASK_MODEL picks the model, else the Local AI
 tab's default. For a harder question, /claude <question> hands it to Claude Code (your Claude plan, no paid
 API); Claude can search the web for it but can't run commands or change files from here.
@@ -21,6 +27,8 @@ import select
 import shutil
 import subprocess
 import sys
+import signal
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +39,11 @@ STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.loc
 BLACKHAT = "--blackhat" in sys.argv[1:] or os.environ.get("ITH_ASK_MODE") == "blackhat"
 ASK_DIR = os.path.join(STATE, "blackhat" if BLACKHAT else "ask")
 UNCENSORED = ("dolphin", "uncensored", "abliterated")
+MAIN_MODEL = os.environ.get("ITHACA_MAIN_MODEL") or "qwen3.5:9b"   # the model the GPU keeps loaded
+try:
+    BLACKHAT_IDLE = max(1, int(os.environ.get("ITHACA_BLACKHAT_IDLE_MINUTES") or 10)) * 60
+except ValueError:
+    BLACKHAT_IDLE = 600
 BLACKHAT_PULL = "dolphin3:8b"   # Dolphin 3.0 (Llama 3.1 8B), 4.9 GB: fits the laptop's 8 GB GPU
 # The never-hand-over-to-Claude switch (ith-local-only): while the file exists, /claude is refused.
 LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ithaca", "local-only")
@@ -227,6 +240,8 @@ def say(text, key="ITH_MUTED"):
 def ask_local(model, messages, budget):
     body = {"model": model, "stream": True, "think": False,
             "messages": [{"role": "system", "content": system_prompt()}] + trim(messages, budget)}
+    if BLACKHAT:   # never held for the server's long default: it gives the GPU back soon after Blackhat goes quiet
+        body["keep_alive"] = BLACKHAT_IDLE + 300
     out, r = Renderer(), None
     try:
         try:
@@ -319,6 +334,83 @@ def pull(name):
     return False
 
 
+# ---- the GPU swap (Blackhat) --------------------------------------------------------------------------------
+
+def unload(model):
+    try:
+        call("/api/generate", {"model": model, "keep_alive": 0}, timeout=60).close()
+    except Exception:  # noqa: BLE001  already gone, or the laptop is asleep
+        pass
+
+
+def restore_gpu(uncensored):
+    """Unload the uncensored model and load the main model back for good. Safe to run twice."""
+    unload(uncensored)
+    try:
+        call("/api/generate", {"model": MAIN_MODEL, "keep_alive": -1}, timeout=600).close()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class GpuSwap:
+    """Blackhat borrows the GPU from the main model and gives it back once it has been quiet for a while."""
+
+    def __init__(self, idle=BLACKHAT_IDLE):
+        self.idle, self.active, self.busy, self.last = idle, "", False, 0.0
+        self.lock = threading.Lock()
+
+    def begin(self, model):
+        with self.lock:
+            self.busy, self.last = True, time.time()
+            if self.active == model or model == MAIN_MODEL:
+                return
+            if not self.active:   # explicit, so the two never end up sharing the GPU half on the CPU
+                say(f"Taking {MAIN_MODEL} off the GPU to load {model}; it comes back when Blackhat is done.", "ITH_DIM")
+                unload(MAIN_MODEL)
+            else:                 # switched uncensored models: drop the previous one
+                unload(self.active)
+            self.active = model
+
+    def end(self):
+        with self.lock:
+            self.busy, self.last = False, time.time()
+
+    def due(self, now=None):
+        return bool(self.active) and not self.busy and (now or time.time()) - self.last >= self.idle
+
+    def give_back(self, announce=True):
+        with self.lock:
+            model, self.active = self.active, ""
+        if not model:
+            return
+        ok = restore_gpu(model)
+        if announce:
+            text = f"Blackhat went quiet: {model} unloaded and {MAIN_MODEL} is back on the GPU." if ok else \
+                f"{model} unloaded; {MAIN_MODEL} couldn't be loaded back yet (it loads on its next use)."
+            print("\r\033[K" + fg("ITH_DIM") + "  " + text + RESET)
+            try:
+                readline.redisplay()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def watch(self):
+        def loop():
+            while True:
+                time.sleep(15)
+                if self.due():
+                    self.give_back()
+        threading.Thread(target=loop, daemon=True).start()
+
+    def hand_off(self):
+        """On closing: give the GPU back from a detached helper, so closing the tab is instant."""
+        with self.lock:
+            model, self.active = self.active, ""
+        if model:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "--restore-gpu", model], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 # ---- input --------------------------------------------------------------------------------------------------
 
 def read_question():
@@ -339,6 +431,8 @@ BLACKHAT_HELP = f"""Type a message and press Enter. Your conversation carries on
   /model [name]     show or switch the model (uncensored ones are picked by default)
   /pull [name]      download a model ({BLACKHAT_PULL} if no name; check it fits the GPU first)
   /quit             close this tab (Alt+7 opens it again)
+While you chat, the uncensored model has the GPU; {MAIN_MODEL} goes back on it after
+{BLACKHAT_IDLE // 60} quiet minutes or when you close the tab.
 This tab stays on your home machines: it never hands anything to Claude."""
 
 HELP = """Type a question and press Enter. Your conversation carries on until you start a new one.
@@ -349,6 +443,26 @@ HELP = """Type a question and press Enter. Your conversation carries on until yo
 
 
 def main():
+    if sys.argv[1:2] == ["--restore-gpu"] and len(sys.argv) > 2:
+        restore_gpu(sys.argv[2])
+        return
+    swap = GpuSwap() if BLACKHAT else None
+    if swap:
+        swap.watch()
+
+        def closing(*_):
+            swap.hand_off()
+            os._exit(0)
+        signal.signal(signal.SIGHUP, closing)    # the tab's window was closed
+        signal.signal(signal.SIGTERM, closing)
+    try:
+        chat(swap)
+    finally:
+        if swap:
+            swap.hand_off()
+
+
+def chat(swap):
     load_theme()
     messages = load()
     model, budget = "", 20000
@@ -440,11 +554,15 @@ def main():
             budget = context_chars(model)
         messages.append({"role": "user", "content": q})
         print()
+        if swap:
+            swap.begin(model)
         try:
             reply = ask_local(model, messages, budget)
         except Exception as exc:  # noqa: BLE001
             say(f"The model didn't answer ({type(exc).__name__}). Try again" + ("." if BLACKHAT else ", or /claude <question>."), "ITH_AMBER")
             reply = ""
+        if swap:
+            swap.end()
         if reply:
             messages.append({"role": "assistant", "content": reply})
         else:
