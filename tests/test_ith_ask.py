@@ -1,11 +1,13 @@
 """The Blackhat tab's GPU swap: the main model gives the GPU to the uncensored one, and gets it back."""
 import importlib.machinery
 import importlib.util
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -132,6 +134,108 @@ class GpuSwapTests(unittest.TestCase):
     def test_blackhat_only_uses_uncensored_models(self):
         self.assertEqual(self.ask.default_model(["qwen3.5:9b", "llama3.1:8b"]), "")
         self.assertEqual(self.ask.default_model(["qwen3.5:9b", "dolphin3:8b"]), "dolphin3:8b")
+
+
+class StreamReply:
+    """A fake streamed /api/chat reply."""
+
+    def __init__(self, text):
+        self.lines = [json.dumps({"message": {"content": w}}).encode() for w in text.split(" ")]
+        self.lines.append(json.dumps({"done": True}).encode())
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def read(self):
+        return json.dumps({"message": {"content": self.plan}}).encode()
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class SubAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.ask = load_ask()
+        self.temp = tempfile.TemporaryDirectory()
+        self.sent = []
+        self.patches = [patch.object(self.ask, "say", lambda *a, **k: None),
+                        patch.object(self.ask, "JOBS_DIR", os.path.join(self.temp.name, "jobs")),
+                        patch.object(self.ask, "system_prompt", lambda: "SYSTEM"),
+                        patch("builtins.print", lambda *a, **k: None)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.temp.cleanup()
+
+    def fake_call(self, path, body=None, timeout=8):
+        self.sent.append(body)
+        if not body.get("stream"):
+            reply = StreamReply("")
+            reply.plan = json.dumps({"steps": self.plan})
+            return reply
+        return StreamReply(f"result-{len(self.sent)}")
+
+    def test_the_plan_is_cleaned_and_capped(self):
+        self.plan = [{"title": "  A   first\nstep ", "task": "Do A"}, {"title": "", "task": ""}, "junk"] + \
+            [{"title": f"S{n}", "task": f"Do {n}"} for n in range(10)]
+        with patch.object(self.ask, "call", self.fake_call):
+            steps = self.ask.plan_job("dolphin3:8b", "a big job")
+        self.assertEqual(len(steps), self.ask.MAX_STEPS)
+        self.assertEqual(steps[0], {"title": "A first step", "task": "Do A"})
+        self.assertEqual(self.sent[0]["format"], self.ask.PLAN_SCHEMA)
+        self.assertEqual(self.sent[0]["keep_alive"], self.ask.BLACKHAT_IDLE + 300)
+
+    def test_each_step_is_its_own_sub_agent_and_the_answer_combines_them(self):
+        steps = [{"title": "Outline", "task": "Write the outline"}, {"title": "Draft", "task": "Write the draft"}]
+        with patch.object(self.ask, "call", self.fake_call), patch.object(self.ask, "open_panel", lambda d: True) as _:
+            answer = self.ask.run_job("dolphin3:8b", "write a story", steps)
+        self.assertEqual(len(self.sent), 3)                        # two sub-agents, then the combining pass
+        first, second, combine = (b["messages"][-1]["content"] for b in self.sent)
+        self.assertIn("You are doing step 1: Outline", first)
+        self.assertNotIn("Notes from the steps before", first)
+        self.assertIn("Notes from the steps before", second)
+        self.assertIn("result-1", second)                          # step 2 sees step 1's result
+        self.assertIn("## Outline\nresult-1", combine)
+        self.assertIn("## Draft\nresult-2", combine)
+        self.assertEqual(answer, "result-3")
+        job_dir = os.path.join(self.ask.JOBS_DIR, os.listdir(self.ask.JOBS_DIR)[0])
+        record = json.load(open(os.path.join(job_dir, "job.json")))
+        self.assertEqual(record["status"], "done")
+        self.assertEqual([s["status"] for s in record["steps"]], ["done", "done"])
+        kinds = [json.loads(line)["t"] for line in open(os.path.join(job_dir, "events.jsonl"))]
+        self.assertEqual(kinds[0], "job")
+        self.assertEqual(kinds[-1], "end")
+        self.assertEqual(kinds.count("step"), 2)
+
+    def test_the_panel_opens_beside_the_chat_without_taking_focus(self):
+        with patch.dict(os.environ, {"TMUX_PANE": "%7"}), patch.object(self.ask.shutil, "which", lambda n: "/usr/bin/tmux"), \
+                patch.object(self.ask.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertTrue(self.ask.open_panel("/x/jobs/1"))
+        command = run.call_args[0][0]
+        self.assertEqual(command[:4], ["tmux", "split-window", "-h", "-d"])
+        self.assertEqual(command[-3:], ["--blackhat", "--panel", "/x/jobs/1"])
+        with patch.dict(os.environ, {"TMUX_PANE": ""}):
+            self.assertFalse(self.ask.open_panel("/x/jobs/1"))     # outside tmux: steps print in the chat
+
+    def test_stopping_a_job_marks_it_stopped_and_gives_the_gpu_clock_back(self):
+        def interrupted(path, body=None, timeout=8):
+            raise KeyboardInterrupt
+        swap = unittest.mock.Mock()
+        with patch.object(self.ask, "call", interrupted), patch.object(self.ask, "open_panel", lambda d: True):
+            self.assertEqual(self.ask.run_job("dolphin3:8b", "job", [{"title": "A", "task": "a"}, {"title": "B", "task": "b"}], swap), "")
+        record = json.load(open(os.path.join(self.ask.JOBS_DIR, os.listdir(self.ask.JOBS_DIR)[0], "job.json")))
+        self.assertEqual(record["status"], "stopped")
+        swap.end.assert_called_once()
 
 
 if __name__ == "__main__":
