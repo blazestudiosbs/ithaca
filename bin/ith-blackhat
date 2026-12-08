@@ -1,0 +1,1434 @@
+#!/usr/bin/env python3
+"""The Blackhat tab as one full screen: chat, sub-agents, live work and connectors side by side.
+
+  ith-blackhat        the Blackhat screen (the Blackhat tab runs this)
+
+Everything Blackhat does is on screen while it happens, without a shell:
+  Chat     the conversation; the model's thinking shows dimmed above its reply (Ctrl-T shows or hides old thinking)
+  Tasks    the job: each sub-agent's state, model, time and latest action, what runs next, messages waiting,
+           code work waiting for /merge, and earlier jobs
+  Live     what the sub-agents are doing right now: their thinking, the files they read and edit, the commands
+           and the project's tests as they run (when nothing runs, the last job's record)
+  Links    connectors: your home models and what is on the GPU, the GPU swap's timer, the chat and code models,
+           OpenCode, GitHub (your gh login), the project, and Claude/the cloud (never used here)
+
+Wide screens show Chat beside Tasks and Live; narrow ones (a phone) show one at a time with tabs on top.
+Tab / Shift-Tab or a click picks a pane, PgUp/PgDn or the mouse wheel scrolls it, End follows the bottom again.
+Jobs and replies run in the background, so the screen and the chat stay usable: messages typed while a job runs
+wait their turn (shown under Tasks). Esc or Ctrl-C stops what is running. Questions (run these sub-agents? allow
+this command?) show above the input and take y or n.
+
+The commands, models, GPU swap and sub-agents are ith-ask's (ith-ask --blackhat is the plain-terminal version).
+"""
+import curses
+import importlib.machinery
+import importlib.util
+import json
+import locale
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import unicodedata
+from collections import deque
+
+os.environ["ITH_ASK_MODE"] = "blackhat"
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def load_ask():
+    loader = importlib.machinery.SourceFileLoader("ith_ask", os.path.join(HERE, "ith-ask"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+A = load_ask()
+PANES = ("chat", "tasks", "live", "links")
+TITLES = {"chat": "Chat", "tasks": "Tasks", "live": "Live", "links": "Links"}
+WIDE = 110          # from here Chat sits beside Tasks and Live
+SPIN = "·✢✳✶✻✽✻✶✳✢"
+LIVE_LINES = 4000
+
+
+# ---- text helpers --------------------------------------------------------------------------------------------
+
+def cell(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def width(text):
+    return sum(cell(c) for c in text)
+
+
+def cut(text, room):
+    """The text cut to room cells ("…" when it was longer)."""
+    if room <= 0:
+        return ""
+    if width(text) <= room:
+        return text
+    out, used = "", 0
+    for ch in text:
+        if used + cell(ch) > room - 1:
+            break
+        out += ch
+        used += cell(ch)
+    return out + "…"
+
+
+def wrap(text, room, indent="", hang=None):
+    """Lines of at most room cells; hang is the indent of the lines after the first (default: indent)."""
+    room = max(8, room)
+    hang = indent if hang is None else hang
+    lines = textwrap.wrap(text, room, initial_indent=indent, subsequent_indent=hang, break_on_hyphens=False,
+                          drop_whitespace=True, replace_whitespace=False) if text.strip() else [indent.rstrip()]
+    return [cut(line, room) for line in lines] or [""]
+
+
+def ago(t):
+    s = int(time.time() - t)
+    if s < 60:
+        return f"{s}s ago"
+    if s < 3600:
+        return f"{s // 60}m ago"
+    if s < 86400:
+        return f"{s // 3600}h ago"
+    return f"{s // 86400}d ago"
+
+
+def clock(seconds):
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}" if seconds < 3600 else f"{seconds // 3600}h{seconds % 3600 // 60:02d}"
+
+
+def markdown_lines(text, room, lead="⏺ ", body="TEXT"):
+    """A reply as (text, colour, bold) lines: headings, bullets, code blocks; ** and ` marks are dropped."""
+    out, in_code, first = [], False, True
+    for raw in text.split("\n"):
+        if raw.strip().startswith("```"):
+            in_code = not in_code
+            out.append(("  ┌─" if in_code else "  └─", "DIM", False))
+            continue
+        if in_code:
+            out += [(line, "CYAN", False) for line in wrap(raw, room, "  │ ", "  │ ")] if raw.strip() else [("  │", "DIM", False)]
+            continue
+        heading = re.match(r"^#{1,6}\s+(.*)", raw)
+        line = heading.group(1) if heading else re.sub(r"^(\s*)[-*] ", r"\1• ", raw)
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        line = re.sub(r"`([^`]+)`", r"\1", line)
+        hang = re.match(r"^(\s*(?:• |\d+[.)] )?)", line).group(1)
+        prefix = lead if first and line.strip() else "  "
+        for n, piece in enumerate(wrap(line, room, prefix, "  " + " " * len(hang))):
+            out.append((piece, "ACCENT2" if heading else body, bool(heading)))
+        if line.strip():
+            first = False
+    return out
+
+
+# ---- what the sub-agents' output means ----------------------------------------------------------------------
+
+def classify(line, thinking=False):
+    """(kind, thinking now) for a line a sub-agent or a check printed. Kinds: think, turn, read, edit, fail, cmd,
+    add, del, check, text."""
+    thinking = A.is_thinking(line, thinking)
+    if thinking:
+        return "think", True
+    if line.startswith("> ") and " · " in line:
+        return "turn", False
+    if line.startswith("→ "):
+        return "read", False
+    if line.startswith("← "):
+        return "edit", False
+    if line.startswith(("✗ ", "Error: ", "FAILED", "Traceback")) or "auto-rejecting" in line:
+        return "fail", False
+    if line.startswith("$ "):
+        return "check" if "(Blackhat's own check)" in line else "cmd", False
+    if line.startswith("+") and not line.startswith("+++"):
+        return "add", False
+    if line.startswith("-") and not line.startswith("---"):
+        return "del", False
+    return "text", False
+
+
+KIND_COLOUR = {"think": "DIM", "turn": "MUTED", "read": "CYAN", "edit": "GREEN", "fail": "AMBER", "cmd": "ACCENT",
+               "check": "ACCENT2", "add": "GREEN", "del": "RED", "text": "TEXT", "note": "MUTED", "head": "ACCENT2"}
+
+
+def action(kind, line):
+    """The short "latest action" a line stands for, or ""."""
+    if kind in ("read", "edit"):   # "→ Read calc.py" says it already
+        return line[2:].strip()
+    if kind in ("cmd", "check"):
+        return "running " + line[2:].replace("(Blackhat's own check)", "").strip()
+    if kind == "fail":
+        return line.strip()
+    if kind == "think":
+        return "thinking"
+    return ""
+
+
+# ---- the screen's state (shared by the worker threads and the drawing loop) ---------------------------------
+
+class Board:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.chat = []                  # {"kind": user|reply|think|note|stats, "text": str, "colour": str}
+        self.live = deque(maxlen=LIVE_LINES)   # (kind, text)
+        self.live_partial, self.live_think = "", False
+        self.live_title = ""
+        self.job = None                 # the job on screen: {"id","goal","status","started","steps":[…]}
+        self.plan = None                # steps proposed and waiting for a yes
+        self.activity = ""              # what runs right now ("" = idle)
+        self.activity_started = 0.0
+        self.question = None            # {"text", "event", "answer"}
+        self.waiting = []               # messages typed while busy
+        self.links = {}                 # connector name -> (state ok|warn|off, text)
+        self.model = ""
+        self.show_thinking = False
+        self.changed = True
+
+    def touch(self):
+        self.changed = True
+
+    def note(self, text, colour="MUTED"):
+        with self.lock:
+            for line in str(text).splitlines() or [""]:
+                self.chat.append({"kind": "note", "text": line, "colour": colour})
+            self.touch()
+
+    def busy(self, label):
+        with self.lock:
+            if label and not self.activity:
+                self.activity_started = time.time()
+            self.activity = label
+            self.touch()
+
+    # live stream ------------------------------------------------------------------------------------------
+    def live_feed(self, text, kind=None, step=None):
+        with self.lock:
+            self.live_partial += text
+            while "\n" in self.live_partial:
+                line, self.live_partial = self.live_partial.split("\n", 1)
+                self.live_line(line, kind, step)
+            self.touch()
+
+    def live_line(self, line, kind=None, step=None):
+        if kind is None:
+            kind, self.live_think = classify(line, self.live_think)
+        self.live.append((kind, line))
+        if step is not None and self.job and 0 <= step < len(self.job["steps"]):
+            s = self.job["steps"][step]
+            what = action(kind, line)
+            if what and what != "thinking":
+                s["last"] = what
+                s.setdefault("actions", []).append((kind, line.strip()))
+                del s["actions"][:-6]
+            elif what == "thinking":
+                s["last"] = "thinking"
+
+    def live_flush(self, step=None):
+        with self.lock:
+            if self.live_partial:
+                self.live_line(self.live_partial, None, step)
+                self.live_partial = ""
+
+    # job events (from ith-ask's JobLog) --------------------------------------------------------------------
+    def on_job(self, job, ev):
+        kind = ev.get("t")
+        with self.lock:
+            if kind == "job":
+                self.plan = None
+                self.job = {"id": job.id, "goal": ev.get("goal", ""), "status": "running",
+                            "started": ev.get("at") or job.record.get("started") or time.time(),
+                            "steps": [{"title": s["title"], "kind": s.get("kind", "text"), "status": "waiting",
+                                       "last": "", "actions": []} for s in job.record["steps"]],
+                            "branch": (job.record.get("copy") or {}).get("branch", "")}
+                self.live.clear()
+                self.live_partial, self.live_think = "", False
+                self.live_title = "Job " + job.id
+                self.live.append(("head", "▓▒░ " + cut(ev.get("goal", ""), 200)))
+            elif not self.job:
+                return
+            elif kind == "step":
+                i = ev["i"]
+                self.live_flush()
+                s = self.job["steps"][i]
+                s.update(status="running", started=ev.get("at") or time.time(), model=ev.get("model", ""), last="starting")
+                self.job["current"] = i
+                self.job["branch"] = (job.record.get("copy") or {}).get("branch", "") or self.job.get("branch", "")
+                self.live.append(("head", ""))
+                self.live.append(("head", f"── Sub-agent {i + 1}/{ev.get('n')}: {s['title']}  [{s['kind']} · {ev.get('model', '')}]"))
+                self.live_think = False
+                self.busy(f"Sub-agent {i + 1}/{ev.get('n')} · {s['title']}")
+            elif kind == "text":
+                self.live_feed(ev.get("s", ""), None, self.job.get("current"))
+            elif kind == "think":
+                self.live_think_feed(ev.get("s", ""))
+            elif kind == "check":
+                s = self.job["steps"][ev["i"]]
+                s["check"] = (ev.get("cmd", ""), ev.get("state", ""), ev.get("attempt", 1))
+                if ev.get("state") == "running":
+                    s["last"] = f"checking: {ev.get('cmd')}"
+            elif kind == "stepdone":
+                self.live_flush(ev.get("i"))
+                s = self.job["steps"][ev["i"]]
+                s.update(status="done" if ev.get("ok") else "empty", ended=ev.get("at") or time.time(), why=ev.get("why", ""))
+                s["last"] = "done" if ev.get("ok") else (ev.get("why") or "nothing came back")
+                self.job["current"] = None
+            elif kind == "combine":
+                self.live_flush()
+                self.live.append(("head", ""))
+                self.live.append(("head", f"── Putting it together  [{ev.get('model', '')}]"))
+                self.job["combining"] = True
+                self.busy("Putting the answer together")
+            elif kind == "end":
+                self.live_flush()
+                self.job.update(status=ev.get("status", "done"), ended=ev.get("at") or time.time(), combining=False)
+                for s in self.job["steps"]:
+                    if s["status"] in ("running", "waiting"):
+                        s["status"] = "stopped" if s["status"] == "running" else "skipped"
+                self.live.append(("head", f"── Job {self.job['status']}"))
+            self.touch()
+
+    def live_think_feed(self, text):
+        with self.lock:
+            # thinking arrives in pieces; keep it on its own dim lines
+            if not self.live or self.live[-1][0] != "think" or self.live_partial:
+                self.live_flush()
+                self.live.append(("think", "✻ "))
+            kind, last = self.live.pop()
+            parts = (last + text).split("\n")
+            for p in parts:
+                self.live.append(("think", p))
+            if self.job and self.job.get("current") is not None:
+                self.job["steps"][self.job["current"]]["last"] = "thinking"
+            self.touch()
+
+
+# ---- the app ---------------------------------------------------------------------------------------------------
+
+class App:
+    def __init__(self, stdscr, board):
+        self.scr, self.b = stdscr, board
+        self.focus = "chat"
+        self.scroll = {p: 0 for p in PANES}     # lines up from the bottom (chat, live) or down from the top
+        self.regions = {}                       # pane -> (y, x, h, w) last drawn
+        self.tabs = []                          # (x0, x1, pane) of the tab bar
+        self.input, self.cursor, self.history, self.hpos = "", 0, [], None
+        self.messages = A.load()
+        self.budget = 20000
+        self.jobs = queue.Queue()
+        self.swap = A.GpuSwap()
+        self.thinks = {}
+        self.quit = False
+        self.colours = {}
+        self.cache = {}
+
+    def cached(self, key, ttl, fn):
+        """fn()'s result, kept ttl seconds (drawing runs several times a second; files and git don't need to)."""
+        at, value = self.cache.get(key, (0.0, None))
+        if time.time() - at > ttl:
+            value = fn()
+            self.cache[key] = (time.time(), value)
+        return value
+
+    # ---- set-up ----------------------------------------------------------------------------------------------
+    def start(self):
+        A.load_theme()
+        self.setup_curses()
+        A.say = lambda text, key="ITH_MUTED": self.b.note(text, key.replace("ITH_", ""))
+        A.confirm = self.ask
+        A.JobLog.listeners.append(self.b.on_job)
+        self.swap.watch(on_release=lambda m: self.b.note(f"Blackhat went quiet: {m} unloaded, {A.MAIN_MODEL} is "
+                                                        "back on the GPU.", "DIM"))
+        for m in self.messages:
+            self.b.chat.append({"kind": "user" if m["role"] == "user" else "reply", "text": m["content"]})
+        if self.messages:
+            self.b.note(f"Continuing your last conversation ({len(self.messages) // 2} questions). /new starts fresh.", "DIM")
+        else:
+            self.b.note("Blackhat: uncensored, private, on your home models. Nothing here goes to Claude or the "
+                        "cloud. /help lists the commands.", "DIM")
+        self.load_last_job()
+        threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.watch_links, daemon=True).start()
+
+    def setup_curses(self):
+        curses.curs_set(1)
+        curses.raw()        # Ctrl-C arrives as a key (it stops what runs) instead of killing the screen
+        self.scr.keypad(True)
+        self.scr.timeout(100)
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+            curses.mouseinterval(0)
+        except curses.error:
+            pass
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            names = ["TEXT", "MUTED", "DIM", "ACCENT", "ACCENT2", "CYAN", "GREEN", "AMBER", "RED", "LINE"]
+            for n, name in enumerate(names, start=1):
+                hexv = A.THEME.get("ITH_" + name) or {"RED": "#ef6262"}.get(name, "#e8eefb")
+                try:
+                    curses.init_pair(n, nearest(hexv, curses.COLORS), bg)
+                    self.colours[name] = curses.color_pair(n)
+                except curses.error:
+                    self.colours[name] = 0
+
+    def colour(self, name, bold=False):
+        return self.colours.get(name, 0) | (curses.A_BOLD if bold else 0)
+
+    # ---- connectors ------------------------------------------------------------------------------------------
+    def watch_links(self):
+        gh_at, gh = 0.0, ("off", "not checked yet")
+        oc = ""
+        while not self.quit:
+            links = {}
+            models = []
+            if not A.URL:
+                links["models"] = ("off", "no home models set up (ITHACA_OLLAMA_URL)")
+            else:
+                started = time.time()
+                try:
+                    models = A.list_models()
+                    with A.call("/api/ps", timeout=4) as r:
+                        loaded = json.load(r).get("models", [])
+                    ms = int((time.time() - started) * 1000)
+                    links["models"] = ("ok", f"answering ({ms} ms) · {len(models)} installed")
+                    links["loaded"] = ("ok", ", ".join(f"{m.get('name')} {(m.get('size_vram') or 0) / 1e9:.1f} GB"
+                                                       for m in loaded) or "nothing loaded")
+                except Exception as exc:  # noqa: BLE001  laptop asleep
+                    links["models"] = ("off", f"not answering ({type(exc).__name__}): the machine may be asleep")
+            try:
+                rec = A.gpu_record()
+            except OSError:
+                rec = {}
+            held = rec.get("model") or ""
+            if held and rec.get("busy"):
+                links["gpu"] = ("warn", f"{held} (Blackhat's, working)")
+            elif held:
+                left = A.BLACKHAT_IDLE - (time.time() - float(rec.get("last") or 0))
+                links["gpu"] = ("warn", f"{held} (Blackhat's) · back to {A.MAIN_MODEL} in {clock(left)} or /done")
+            else:
+                links["gpu"] = ("ok", f"{A.MAIN_MODEL} (main model)")
+            chat_model = A.default_model(models) if models else self.b.model
+            if models:
+                links["chat"] = ("ok", chat_model) if chat_model else ("warn", "no uncensored model installed: /pull")
+            code_ok = A.CODE_MODEL in models
+            links["code"] = ("ok" if code_ok else "warn", A.CODE_MODEL + ("" if code_ok else " (not installed: /pull " + A.CODE_MODEL + ")"))
+            if not oc:
+                try:
+                    oc = subprocess.run(["opencode", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+                except (OSError, subprocess.TimeoutExpired):
+                    oc = ""
+            running = self.b.job and self.b.job.get("current") is not None and \
+                self.b.job["steps"][self.b.job["current"]]["kind"] == "code" and self.b.job["status"] == "running"
+            links["opencode"] = ("ok" if oc else "off", (oc or "not installed") + (" · a sub-agent is using it" if running else " · idle"))
+            if time.time() - gh_at > 300:
+                gh_at, gh = time.time(), gh_state()
+            links["github"] = gh
+            project = A.current_project()
+            links["project"] = ("ok", A.project_line(project)) if project else ("off", "none · /projects lists them")
+            waiting = A.last_job()
+            if waiting:
+                links["waiting"] = ("warn", f"{waiting.get('branch')} in {waiting.get('project')}: /merge or /discard")
+            links["cloud"] = ("off", "never used: Blackhat stays on your home machines")
+            with self.b.lock:
+                self.b.links = links
+                if chat_model:
+                    self.b.model = chat_model
+                self.b.touch()
+            for _ in range(100):
+                if self.quit:
+                    return
+                time.sleep(0.1)
+
+    # ---- the work lane ---------------------------------------------------------------------------------------
+    def worker(self):
+        while True:
+            text = self.jobs.get()
+            with self.b.lock:
+                if text in self.b.waiting:
+                    self.b.waiting.remove(text)
+            A.STOP.clear()
+            try:
+                self.handle(text)
+            except KeyboardInterrupt:
+                self.b.note("(stopped)", "DIM")
+            except Exception as exc:  # noqa: BLE001  never let one message take the screen down
+                self.b.note(f"That went wrong: {type(exc).__name__}: {str(exc)[:200]}", "AMBER")
+            finally:
+                A.STOP.clear()
+                self.b.busy("")
+
+    def busy_now(self):
+        return bool(self.b.activity) or not self.jobs.empty()
+
+    def submit(self, text):
+        text = text.strip()
+        if not text:
+            return
+        if self.b.question:
+            q = self.b.question
+            q["answer"] = text.lower() in ("y", "yes", "yeah", "yep", "go", "ok", "sure")
+            self.b.note(f"> {text}", "MUTED")
+            self.b.question = None
+            q["event"].set()
+            return
+        self.history.append(text)
+        if text in ("/quit", "/exit"):
+            self.quit = True
+            return
+        if text in ("/help", "?"):
+            self.b.note(HELP, "TEXT")
+            return
+        if text == "/stop":
+            self.stop()
+            return
+        if text == "/thinking":
+            self.b.show_thinking = not self.b.show_thinking
+            self.b.touch()
+            return
+        if self.busy_now():
+            if text.split()[0] in ("/new", "/project", "/merge", "/discard", "/done", "/pull") and self.b.activity:
+                self.b.note(f"{text.split()[0]} waits until what's running is done (Esc stops it).", "DIM")
+            with self.b.lock:
+                self.b.waiting.append(text)
+        self.b.chat.append({"kind": "user", "text": text})
+        self.scroll["chat"] = 0
+        self.jobs.put(text)
+        self.b.touch()
+
+    def stop(self):
+        if self.b.question:
+            q = self.b.question
+            q["answer"] = False
+            self.b.question = None
+            q["event"].set()
+        if self.b.activity:
+            A.STOP.set()
+            self.b.note("Stopping…", "DIM")
+
+    def ask(self, question):
+        """A yes/no question from a worker: shown above the input, answered with y or n."""
+        if threading.current_thread() is threading.main_thread():
+            return False
+        q = {"text": question, "event": threading.Event(), "answer": False}
+        with self.b.lock:
+            self.b.question = q
+            self.b.note("? " + question, "ACCENT")
+        while not q["event"].wait(0.2):
+            if A.STOP.is_set():
+                self.b.question = None
+                return False
+        return q["answer"]
+
+    def models(self):
+        try:
+            return A.list_models()
+        except Exception:  # noqa: BLE001
+            self.b.note("Your home models aren't answering; the machine running them may be asleep. Try again in a "
+                        "bit.", "AMBER")
+            return None
+
+    def chat_model(self, models):
+        model = self.b.model if self.b.model in models else A.default_model(models)
+        if not model:
+            self.b.note(f"No uncensored model is installed yet. Type /pull to download {A.BLACKHAT_PULL} (4.9 GB), "
+                        "or /model <name> to use one you have.", "AMBER")
+            return ""
+        if model != self.b.model or not self.budget:
+            self.budget = A.context_chars(model)
+        self.b.model = model
+        return model
+
+    def handle(self, q):
+        b = self.b
+        if q == "/new":
+            A.archive(self.messages)
+            self.messages = []
+            with b.lock:
+                b.chat = []
+            b.note("New conversation.", "DIM")
+            return
+        if q == "/done":
+            b.busy("Giving the GPU back")
+            model = A.release_gpu(force=True)
+            b.note(f"{model} unloaded; {A.MAIN_MODEL} is back on the GPU." if model else f"{A.MAIN_MODEL} already has the GPU.", "DIM")
+            return
+        if q == "/projects":
+            b.busy("Listing projects and GitHub repos")
+            A.show_projects()
+            return
+        if q == "/project" or q.startswith("/project "):
+            name = q[len("/project"):].strip()
+            if name in ("none", "off"):
+                A.set_project("")
+                b.note("No project: /big jobs only write text.", "DIM")
+            elif name and A.project_path(name):
+                A.pick_project(name)
+            elif name:
+                b.busy("Looking for it on GitHub")
+                repo = A.find_repo(name, A.github_repos())
+                if not repo:
+                    b.note(f"No project or GitHub repo called {name}. /projects lists them.", "AMBER")
+                    return
+                if not A.confirm(f"Clone {repo} into {A.projects_dir()}?"):
+                    b.note("Not cloned.", "DIM")
+                    return
+                b.busy(f"Cloning {repo}")
+                cloned, text = A.clone_repo(repo)
+                b.note(text, "GREEN" if cloned else "AMBER")
+                if cloned:
+                    A.pick_project(cloned)
+            else:
+                b.note("Project: " + (A.current_project() or "none (/project <name> picks one, /projects lists them)"), "DIM")
+            return
+        if q.startswith("/read") or q.startswith("/git"):
+            command, _, arg = q.partition(" ")
+            if command not in ("/read", "/git"):
+                b.note("Type /read <file> or /git <log|diff|show|…>.", "DIM")
+                return
+            limit = min(12000, max(2000, (self.budget or 20000) // 2))
+            text, error = (A.read_project_file(A.current_project(), arg.strip(), limit) if command == "/read"
+                           else A.read_git(A.current_project(), arg.strip(), limit))
+            if error:
+                b.note(error, "AMBER")
+                return
+            what = f"{arg.strip()} from {A.current_project()}" if command == "/read" else f"`git {arg.strip()}` in {A.current_project()}"
+            self.messages += [{"role": "user", "content": f"Here is {what}:\n\n```\n{text}\n```"},
+                              {"role": "assistant", "content": f"I have {what} in front of me now. What would you like to know?"}]
+            A.save(self.messages)
+            b.note(f"The model now sees {what} ({text.count(chr(10)) + 1} lines). Ask about it.", "DIM")
+            return
+        if q in ("/merge", "/discard"):
+            record = A.last_job()
+            if not record:
+                b.note("There's no code job waiting.", "DIM")
+            elif q == "/merge":
+                b.busy("Merging")
+                text, ok = A.merge_job(record)
+                b.note(text, "GREEN" if ok else "AMBER")
+            elif A.confirm(f"Throw away the work on {record.get('branch')}?"):
+                A.remove_copy(record, delete_branch=True)
+                b.note("Thrown away.", "DIM")
+            else:
+                b.note("Kept.", "DIM")
+            return
+        if q.startswith("/claude"):
+            b.note("Blackhat never hands anything to Claude. Use the Ask tab (Alt+6) for that.", "AMBER")
+            return
+        if not A.URL:
+            b.note("No home models are set up (ITHACA_OLLAMA_URL).", "AMBER")
+            return
+        b.busy("Checking your home models")
+        models = self.models()
+        if models is None:
+            return
+        if q.startswith("/pull"):
+            name = q[len("/pull"):].strip() or A.BLACKHAT_PULL
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?", name):
+                b.note("That isn't a model name (e.g. dolphin3:8b).", "AMBER")
+                return
+            b.busy(f"Downloading {name}")
+            if A.pull(name, on_status=lambda s: b.busy(f"Downloading {name}: {s}")):
+                os.environ["ITHACA_BLACKHAT_MODEL"] = name
+                b.model = ""
+            return
+        if q.startswith("/model"):
+            name = q[len("/model"):].strip()
+            if name in models:
+                os.environ["ITHACA_BLACKHAT_MODEL"] = name
+                b.model = name
+                self.budget = A.context_chars(name)
+            elif name:
+                b.note(f"No model called {name}.", "AMBER")
+            b.note("Models: " + ", ".join(models), "DIM")
+            b.note("Using: " + (A.default_model(models) or "(none yet: /pull gets one)"), "DIM")
+            return
+        model = self.chat_model(models)
+        if not model:
+            return
+        if q.startswith("/big"):
+            goal = q[len("/big"):].strip()
+            if not goal:
+                b.note("Describe the job after /big, e.g.  /big write a 5-part short story about a heist", "DIM")
+                return
+            reply = self.big(model, goal)
+            if reply:
+                self.messages += [{"role": "user", "content": goal}, {"role": "assistant", "content": reply}]
+                A.save(self.messages)
+                b.chat.append({"kind": "reply", "text": reply})
+            return
+        if q.startswith("/"):
+            b.note(f"There's no {q.split()[0]} command. /help lists them.", "AMBER")
+            return
+        self.reply(model, q)
+
+    def big(self, model, goal):
+        b, project = self.b, A.current_project()
+        if project and A.last_job().get("project"):
+            b.note(f"The last code job (branch {A.last_job().get('branch')}) is still waiting: /merge or /discard it first.", "AMBER")
+            return ""
+        self.swap.begin(model)
+        b.busy(f"Splitting the job into steps ({model})")
+        try:
+            steps = A.plan_job(model, goal, project)
+        finally:
+            self.swap.end()
+        if len(steps) < 2:
+            b.note("That doesn't split into steps: ask it as a normal message instead.", "AMBER")
+            return ""
+        if any(s.get("kind") == "code" for s in steps) and not A.has_tools(A.CODE_MODEL):
+            b.note(f"Code steps need {A.CODE_MODEL}, which isn't installed (or can't use tools). /pull {A.CODE_MODEL} "
+                   "gets it (5 GB).", "AMBER")
+            return ""
+        with b.lock:
+            b.plan = {"goal": goal, "project": project, "steps": steps}
+            b.touch()
+        b.note(f"The plan ({len(steps)} sub-agents{', in ' + project if project else ''}):", "ACCENT2")
+        for n, step in enumerate(steps):
+            b.note(f"{n + 1}. {step['title']}" + ("  [code]" if step.get("kind") == "code" else ""), "ACCENT2")
+            b.note(f"   {step['task'][:300]}", "DIM")
+        b.busy("Waiting for your yes")
+        if not A.confirm(f"Run these {len(steps)} sub-agents?"):
+            with b.lock:
+                b.plan = None
+            b.note("Not run.", "DIM")
+            return ""
+        self.focus_live_if_narrow()
+        return A.run_job(model, goal, steps, self.swap, self.budget, project, quiet=True)
+
+    def focus_live_if_narrow(self):
+        h, w = self.scr.getmaxyx()
+        if w < WIDE and self.focus == "chat":
+            self.focus = "tasks"
+            self.b.touch()
+
+    def thinking_model(self, model):
+        if model not in self.thinks:
+            try:
+                with A.call("/api/show", {"model": model}) as r:
+                    self.thinks[model] = "thinking" in (json.load(r).get("capabilities") or [])
+            except Exception:  # noqa: BLE001
+                self.thinks[model] = False
+        return self.thinks[model]
+
+    def reply(self, model, text):
+        b = self.b
+        self.messages.append({"role": "user", "content": text})
+        think = self.thinking_model(model)
+        body = {"model": model, "stream": True, "think": think, "keep_alive": A.BLACKHAT_IDLE + 300,
+                "messages": [{"role": "system", "content": A.system_prompt()}] + A.trim(self.messages, self.budget)}
+        self.swap.begin(model)
+        b.busy(A.waiting_label(model))
+        started, stats, reply, r = time.time(), {}, "", None
+        thought = {"kind": "think", "text": "", "live": True}
+        answer = {"kind": "reply", "text": "", "live": True}
+        try:
+            r = A.call("/api/chat", body, timeout=300)
+            for raw in r:
+                A.check_stop()
+                chunk = json.loads(raw or b"{}")
+                message = chunk.get("message") or {}
+                with b.lock:
+                    if message.get("thinking"):
+                        if not thought["text"]:
+                            b.chat.append(thought)
+                            b.busy("Thinking")
+                        thought["text"] += message["thinking"]
+                    if message.get("content"):
+                        if not answer["text"]:
+                            b.chat.append(answer)
+                            b.busy(f"Writing ({model})")
+                        answer["text"] += message["content"]
+                        reply += message["content"]
+                    b.touch()
+                if chunk.get("done"):
+                    stats = chunk
+                    break
+        except KeyboardInterrupt:
+            b.note("(stopped)", "DIM")
+            reply = ""
+        except Exception as exc:  # noqa: BLE001
+            b.note(f"The model didn't answer ({type(exc).__name__}). Try again.", "AMBER")
+            reply = ""
+        finally:
+            if r is not None:
+                r.close()
+            self.swap.end()
+            thought["live"] = answer["live"] = False
+        reply = reply.strip()
+        if reply:
+            self.messages.append({"role": "assistant", "content": reply})
+            parts = [f"{time.time() - started:.0f}s"]
+            tokens, spent = stats.get("eval_count") or 0, (stats.get("eval_duration") or 0) / 1e9
+            if tokens:
+                parts.append(f"{tokens} tokens" + (f" · {tokens / spent:.0f} tokens/s" if spent > 0 else ""))
+            if thought["text"]:
+                parts.append(f"thought {len(thought['text'].split())} words (Ctrl-T)")
+            with b.lock:
+                b.chat.append({"kind": "stats", "text": "⎿ " + " · ".join(parts)})
+        else:
+            self.messages.pop()
+        A.save(self.messages)
+        b.touch()
+
+    # ---- the last job, when nothing runs ------------------------------------------------------------------------
+    def load_last_job(self):
+        try:
+            names = sorted(n for n in os.listdir(A.JOBS_DIR) if os.path.isdir(os.path.join(A.JOBS_DIR, n)))
+        except OSError:
+            return
+        if not names:
+            return
+        folder = os.path.join(A.JOBS_DIR, names[-1])
+        try:
+            with open(os.path.join(folder, "job.json"), encoding="utf-8") as fh:
+                record = json.load(fh)
+            with open(os.path.join(folder, "events.jsonl"), encoding="utf-8") as fh:
+                events = [json.loads(line) for line in fh if line.strip()]
+        except (OSError, ValueError):
+            return
+        b = self.b
+
+        class Old:
+            id = names[-1]
+        Old.record = record
+        for ev in events:
+            b.on_job(Old, ev)
+        if b.job:
+            if b.job["status"] == "running":   # the screen it ran in was closed
+                b.job["status"] = record.get("status", "running")
+                if b.job["status"] == "running":
+                    b.job["status"] = "cut off"
+                for s in b.job["steps"]:
+                    if s["status"] == "running":
+                        s["status"] = "stopped"
+            b.job["old"] = True
+            b.live_title = f"Last job ({ago(record.get('ended') or record.get('started') or os.path.getmtime(folder))})"
+        b.busy("")
+
+    # ---- drawing ------------------------------------------------------------------------------------------------
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 8 or w < 30:
+            self.put(0, 0, cut("Make this window bigger for Blackhat.", w - 1), "AMBER")
+            scr.refresh()
+            return
+        with self.b.lock:
+            self.draw_header(w)
+            input_lines = self.input_lines(self.input, self.input_room(w))
+            in_h = min(4, len(input_lines))
+            bottom = h - in_h - 4           # the status line; then the input box (2 edges + its lines) and the hint
+            top = 1
+            self.regions = {}
+            if w >= WIDE:
+                self.tabs = []
+                left = int(w * 0.52)
+                self.pane("chat", top, 0, bottom - top, left)
+                right_h = bottom - top
+                tasks_h = max(6, right_h * 2 // 5)
+                lower = "links" if self.focus == "links" else "live"
+                self.pane("tasks", top, left, tasks_h, w - left)
+                self.pane(lower, top + tasks_h, left, right_h - tasks_h, w - left)
+            else:
+                self.draw_tabs(top, w)
+                self.pane(self.focus, top + 1, 0, bottom - top - 1, w)
+            self.draw_status(bottom, w)
+            self.draw_input(bottom + 1, w, input_lines, in_h)
+            self.draw_hint(h - 1, w)
+            self.b.changed = False
+        scr.refresh()
+
+    def put(self, y, x, text, colour="TEXT", bold=False):
+        try:
+            self.scr.addstr(y, x, text, self.colour(colour, bold))
+        except curses.error:
+            pass
+
+    def draw_header(self, w):
+        b = self.b
+        title = "▓▒░ Blackhat " if w >= 60 else "▓▒░ "
+        self.put(0, 0, title, "ACCENT", True)
+        x = width(title)
+        info = f" {b.model or 'model not picked yet'} · {self.cached('project', 2, A.current_project) or 'no project'}"
+        dots = []
+        for name, label in (("models", "models"), ("gpu", "GPU"), ("opencode", "OpenCode"), ("github", "GitHub")):
+            state = (b.links.get(name) or ("off", ""))[0]
+            dots.append((label, {"ok": "GREEN", "warn": "AMBER"}.get(state, "DIM")))
+        short = w < 90   # a phone: the dots without their names (Links has them)
+        right = len(dots) + 1 if short else sum(width(label) + 3 for label, _ in dots)
+        self.put(0, x, cut(info, max(0, w - x - right - 1)), "MUTED")
+        rx = w - right
+        for label, colour in dots:
+            self.put(0, rx, "●", colour)
+            if not short:
+                self.put(0, rx + 2, label + " ", "DIM")
+            rx += 1 if short else width(label) + 3
+
+    def draw_tabs(self, y, w):
+        x, self.tabs, self.tab_y = 0, [], y
+        for pane in PANES:
+            label = f" {TITLES[pane]}{self.badge(pane)} "
+            on = pane == self.focus
+            self.put(y, x, label, "ACCENT" if on else "DIM", on)
+            if on:
+                try:
+                    self.scr.chgat(y, x, width(label), self.colour("ACCENT", True) | curses.A_REVERSE)
+                except curses.error:
+                    pass
+            self.tabs.append((x, x + width(label), pane))
+            x += width(label) + 1
+        self.put(y, x, cut("Tab ⇄", max(0, w - x - 1)), "DIM")
+
+    def badge(self, pane):
+        b = self.b
+        if pane == "tasks" and b.job and b.job["status"] == "running":
+            done = sum(1 for s in b.job["steps"] if s["status"] in ("done", "empty"))
+            return f" {done}/{len(b.job['steps'])}"
+        if pane == "tasks" and (b.plan or b.question):
+            return " !"
+        if pane == "live" and b.job and b.job["status"] == "running":
+            return " ●"
+        return ""
+
+    def pane(self, name, y, x, h, w):
+        if h < 3 or w < 10:
+            return
+        self.regions[name] = (y, x, h, w)
+        focused = name == self.focus
+        line = "ACCENT" if focused else "LINE"
+        title = f" {TITLES[name]}{self.badge(name)} "
+        if name == "live" and self.b.live_title:
+            title = f" Live · {self.b.live_title} "
+        try:
+            self.scr.addstr(y, x, "╭" + "─" * (w - 2) + "╮", self.colour(line))
+            for r in range(1, h - 1):
+                self.scr.addstr(y + r, x, "│", self.colour(line))
+                self.scr.addstr(y + r, x + w - 1, "│", self.colour(line))
+            self.scr.addstr(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", self.colour(line))
+        except curses.error:
+            pass
+        self.put(y, x + 2, cut(title, w - 4), "ACCENT" if focused else "MUTED", focused)
+        inner_w, inner_h = w - 4, h - 2
+        lines = getattr(self, "lines_" + name)(inner_w)
+        bottom_first = name in ("chat", "live")
+        total = len(lines)
+        off = self.scroll[name]
+        if bottom_first:
+            off = min(off, max(0, total - inner_h))
+            self.scroll[name] = off
+            start = max(0, total - inner_h - off)
+        else:
+            off = min(off, max(0, total - inner_h))
+            self.scroll[name] = off
+            start = off
+        for r, (text, colour, bold) in enumerate(lines[start:start + inner_h]):
+            self.put(y + 1 + r, x + 2, cut(text, inner_w), colour, bold)
+        if total > inner_h:   # where the view is
+            more = (f" ↑ {start} more " if start else "") if not bottom_first else (f" ↓ {off} newer · End " if off else "")
+            if not bottom_first and start + inner_h < total:
+                more += f" ↓ {total - start - inner_h} more "
+            if bottom_first and start:
+                more = f" ↑ PgUp {more}".rstrip() + " "
+            if more.strip():
+                self.put(y + h - 1, x + max(2, w - 2 - width(more)), cut(more, w - 4), "DIM")
+
+    # ---- pane contents: lists of (text, colour, bold) --------------------------------------------------------------
+    def lines_chat(self, room):
+        out = []
+        for entry in self.b.chat:
+            kind, text = entry["kind"], entry["text"]
+            if kind == "user":
+                out.append(("", "TEXT", False))
+                for n, line in enumerate(text.splitlines() or [""]):
+                    out += [(piece, "MUTED", True) for piece in wrap(line, room, "> " if n == 0 else "  ", "  ")]
+            elif kind == "think":
+                body = text.strip().splitlines()
+                live = entry.get("live")
+                if not live and not self.b.show_thinking:
+                    out.append((f"✻ Thought for {len(text.split())} words  (Ctrl-T shows it)", "DIM", False))
+                    continue
+                out.append(("✻ Thinking…" if live else "✻ Thinking", "DIM", False))
+                shown = body[-8:] if live and not self.b.show_thinking else body
+                for line in shown:
+                    out += [(piece, "DIM", False) for piece in wrap(line, room, "  ┊ ", "  ┊ ")]
+            elif kind == "reply":
+                out += markdown_lines(text, room)
+            elif kind == "stats":
+                out.append(("  " + text, "DIM", False))
+            else:
+                out += [(piece, entry.get("colour", "MUTED"), False) for piece in wrap(text, room, "  ", "    ")]
+        return out
+
+    def lines_tasks(self, room):
+        b, out = self.b, []
+        wide_extra = self.scr.getmaxyx()[1] >= WIDE and self.focus != "links"
+        if b.question:
+            out.append(("Waiting for you:", "ACCENT", True))
+            for line in b.question["text"].splitlines():
+                out += [(p, "ACCENT", False) for p in wrap(line, room, "  ")]
+            out.append(("  type y or n below", "DIM", False))
+            out.append(("", "TEXT", False))
+        # the agents
+        out.append(("Agents", "ACCENT2", True))
+        chat_state = "idle"
+        if b.activity and not (b.job and b.job["status"] == "running"):
+            chat_state = b.activity
+        out += [(p, "TEXT", False) for p in wrap(f"◆ chat · {b.model or '—'} · {chat_state}", room, "", "  ")]
+        if b.plan and not (b.job and b.job["status"] == "running" and not b.job.get("old")):
+            out.append(("", "TEXT", False))
+            out += [(p, "ACCENT2", True) for p in wrap("Proposed: " + b.plan["goal"], room, "", "  ")]
+            for n, s in enumerate(b.plan["steps"]):
+                out += [(p, "MUTED", False) for p in wrap(f"○ {n + 1}. {s['title']}  [{s.get('kind', 'text')}]", room, "", "     ")]
+        job = b.job
+        if job:
+            out.append(("", "TEXT", False))
+            state = job["status"] + (" (earlier)" if job.get("old") else "")
+            took = clock((job.get("ended") or time.time()) - job["started"])
+            colour = {"running": "ACCENT", "done": "GREEN"}.get(job["status"], "AMBER")
+            out += [(p, colour, True) for p in wrap(f"Job: {job['goal']}", room, "", "     ")]
+            out.append((f"  {state} · {took}" + (f" · {job['branch']}" if job.get("branch") else ""), "DIM", False))
+            nxt = None
+            for n, s in enumerate(job["steps"]):
+                icon = {"done": "✓", "empty": "·", "running": SPIN[int(time.time() * 8) % len(SPIN)],
+                        "stopped": "■", "skipped": "–"}.get(s["status"], "○")
+                colour = {"done": "GREEN", "empty": "AMBER", "running": "ACCENT", "stopped": "AMBER"}.get(s["status"], "MUTED")
+                spent = ""
+                if s.get("started"):
+                    spent = " " + clock((s.get("ended") or time.time()) - s["started"])
+                out += [(p, colour, s["status"] == "running") for p in
+                        wrap(f"{icon} {n + 1}. {s['title']}  [{s['kind']}]{spent}", room, "", "     ")]
+                if s["status"] == "running":
+                    if s.get("model"):
+                        out.append((cut(f"     {s['model']}", room), "DIM", False))
+                    for kind, line in s.get("actions", [])[-4:]:
+                        out.append((cut(f"     {line}", room), KIND_COLOUR.get(kind, "DIM"), False))
+                    if s.get("last"):
+                        out.append((cut(f"     ▸ {s['last']}", room), "ACCENT", False))
+                elif s["status"] in ("done", "empty") and s.get("check"):
+                    cmd, st, attempt = s["check"]
+                    out.append((cut(f"     check {cmd}: {st}" + (f" (try {attempt})" if attempt > 1 else ""), room),
+                                "GREEN" if st == "passed" else "AMBER", False))
+                elif s["status"] == "empty" and s.get("why"):
+                    out.append((cut(f"     {s['why']}", room), "AMBER", False))
+                if s["status"] == "waiting" and nxt is None:
+                    nxt = n
+            if job["status"] == "running":
+                if job.get("combining"):
+                    out.append(("▸ Next: the answer, put together from the steps", "ACCENT2", False))
+                elif nxt is not None:
+                    out += [(p, "ACCENT2", False) for p in wrap(f"▸ Next: {nxt + 1}. {job['steps'][nxt]['title']}", room, "", "  ")]
+                else:
+                    out.append(("▸ Next: the answer", "ACCENT2", False))
+        if b.waiting:
+            out.append(("", "TEXT", False))
+            out.append((f"Waiting their turn ({len(b.waiting)})", "ACCENT2", True))
+            for text in b.waiting:
+                out.append((cut("  › " + text.replace("\n", " "), room), "MUTED", False))
+        waiting = self.cached("waiting", 2, A.last_job) if not (job and job["status"] == "running") else {}
+        if waiting:
+            out.append(("", "TEXT", False))
+            out += [(p, "AMBER", False) for p in wrap(f"Code waiting for you: {waiting.get('branch')} in "
+                                                      f"{waiting.get('project')} · /merge brings it in, /discard throws it away", room, "", "  ")]
+        history = [(n, r) for n, r in self.cached("history", 3, lambda: recent_jobs(6)) if not job or n != job.get("id")][:5]
+        if history:
+            out.append(("", "TEXT", False))
+            out.append(("Earlier jobs", "ACCENT2", True))
+            for name, rec in history:
+                icon = {"done": "✓", "failed": "✗", "stopped": "■"}.get(rec.get("status"), "·")
+                out.append((cut(f"{icon} {rec.get('goal', '')}", room - 10).ljust(max(0, room - 9)) + ago(rec.get("ended") or rec.get("started") or 0), "MUTED", False))
+        if wide_extra:
+            out.append(("", "TEXT", False))
+            out.append(("Connectors (Tab to Links for more)", "ACCENT2", True))
+            out += self.link_lines(room, short=True)
+        return out
+
+    def lines_live(self, room):
+        b, out = self.b, []
+        if not b.live and not b.live_partial:
+            return [("Nothing has run yet.", "DIM", False), ("", "TEXT", False),
+                    ("/big <job> splits a job into sub-agents; what they think,", "DIM", False),
+                    ("read, edit and run shows up here as it happens.", "DIM", False)]
+        rows = list(b.live) + ([(classify(b.live_partial, b.live_think)[0], b.live_partial)] if b.live_partial else [])
+        for kind, line in rows:
+            colour = KIND_COLOUR.get(kind, "TEXT")
+            if kind == "head":
+                out += [(p, "ACCENT2", True) for p in wrap(line, room)] if line else [("", "TEXT", False)]
+            elif kind == "think":
+                out += [(p, "DIM", False) for p in wrap(line, room, "┊ ", "┊ ")]
+            else:
+                out += [(p, colour, kind in ("check", "cmd")) for p in wrap(line.expandtabs(4), room, "", "  ")]
+        return out
+
+    def lines_links(self, room):
+        out = [("Connectors", "ACCENT2", True)]
+        out += self.link_lines(room)
+        out += [("", "TEXT", False), ("What Blackhat may do", "ACCENT2", True)]
+        for line in ("Chat: answers from your uncensored home model. It can't browse or run commands.",
+                     "/read and /git: show the model a project file or read-only git output.",
+                     "Code sub-agents: read, edit and create files in the job's own copy of the project, run the "
+                     "usual tests and builds. Other commands are turned down and asked about; sudo never runs.",
+                     "Your project only changes when you /merge."):
+            out += [(p, "MUTED", False) for p in wrap(line, room, "• ", "  ")]
+        return out
+
+    def link_lines(self, room, short=False):
+        names = (("models", "Home models"), ("loaded", "On the GPU"), ("gpu", "GPU swap"), ("chat", "Chat model"),
+                 ("code", "Code model"), ("opencode", "OpenCode"), ("github", "GitHub"), ("project", "Project"),
+                 ("waiting", "Waiting code"), ("cloud", "Claude/cloud"))
+        out = []
+        label_w = 13 if room > 40 else 0
+        for key, label in names:
+            if key not in self.b.links:
+                continue
+            state, text = self.b.links[key]
+            colour = {"ok": "GREEN", "warn": "AMBER"}.get(state, "DIM")
+            if label_w:
+                lead = f"● {label:<{label_w}}"
+                pieces = wrap(text, room - len(lead), "", "")
+                out.append((cut(lead + pieces[0], room), colour, False))
+                if not short:
+                    out += [(" " * len(lead) + p, colour, False) for p in pieces[1:]]
+            else:
+                out.append((f"● {label}", colour, True))
+                out += [(p, colour, False) for p in wrap(text, room, "  ", "  ")]
+        if not out:
+            out.append(("checking…", "DIM", False))
+        return out
+
+    # ---- status, input and hint lines ---------------------------------------------------------------------------
+    def draw_status(self, y, w):
+        b = self.b
+        if b.question:
+            first = b.question["text"].splitlines()[0]
+            self.put(y, 0, cut(f"? {first}  [y/N]", w - 1), "ACCENT", True)
+        elif b.activity:
+            spin = SPIN[int(time.time() * 8) % len(SPIN)]
+            self.put(y, 0, cut(f"{spin} {b.activity}… ({clock(time.time() - b.activity_started)} · Esc stops)", w - 1), "ACCENT")
+        elif b.waiting:
+            self.put(y, 0, cut(f"{len(b.waiting)} waiting", w - 1), "DIM")
+
+    def input_room(self, w):
+        return max(8, w - 4 - width(self.prompt()))
+
+    def prompt(self):
+        return "y/n› " if self.b.question else "› "
+
+    @staticmethod
+    def input_lines(text, room):
+        lines = []
+        for raw in text.split("\n"):
+            while width(raw) > room:
+                lines.append(raw[:room])
+                raw = raw[room:]
+            lines.append(raw)
+        return lines or [""]
+
+    def draw_input(self, y, w, lines, in_h):
+        line = "ACCENT" if self.b.question else "LINE"
+        try:
+            self.scr.addstr(y, 0, "╭" + "─" * (w - 2) + "╮", self.colour(line))
+            for r in range(in_h):
+                self.scr.addstr(y + 1 + r, 0, "│", self.colour(line))
+                self.scr.addstr(y + 1 + r, w - 1, "│", self.colour(line))
+        except curses.error:
+            pass
+        shown = lines[-in_h:]
+        prompt = self.prompt()
+        for r, text in enumerate(shown):
+            self.put(y + 1 + r, 2, prompt if r == 0 and len(lines) <= in_h else "  ", "ACCENT", True)
+            self.put(y + 1 + r, 2 + width(prompt), text, "TEXT")
+        if not self.input:
+            hint = "answer y or n" if self.b.question else ("message, or /big <job> · /help" if not self.busy_now()
+                                                            else "type ahead: it waits its turn · Esc stops")
+            self.put(y + 1, 2 + width(prompt), cut(hint, w - 6 - width(prompt)), "DIM")
+        # the cursor
+        room = self.input_room(w)
+        before = self.input_lines(self.input[:self.cursor], room)
+        row, col = len(before) - 1, width(before[-1])
+        if col >= room:
+            row, col = row + 1, 0
+        row = max(0, min(in_h - 1, row - max(0, len(lines) - in_h)))
+        try:
+            self.scr.move(y + 1 + row, 2 + width(prompt) + col)
+        except curses.error:
+            pass
+
+    def draw_hint(self, y, w):
+        hint = "Tab panes · PgUp/PgDn scroll · Esc stops · Ctrl-T thinking · /help"
+        if w < 70:
+            hint = "Tab panes · Esc stops · /help"
+        self.put(y, 0, cut(hint, w - 1), "DIM")
+        try:   # the input box's bottom edge sits right above the hint
+            self.scr.addstr(y - 1, 0, "╰" + "─" * (w - 2) + "╯", self.colour("ACCENT" if self.b.question else "LINE"))
+        except curses.error:
+            pass
+
+    # ---- keys -------------------------------------------------------------------------------------------------
+    def key(self, ch):
+        b = self.b
+        if ch == curses.KEY_RESIZE:
+            b.touch()
+            return
+        if ch == curses.KEY_MOUSE:
+            self.mouse()
+            return
+        if ch in ("\x03", 27, "\x1b"):          # Ctrl-C, Esc: stop (or clear what's typed)
+            if b.activity or b.question:
+                self.stop()
+            elif self.input:
+                self.input, self.cursor = "", 0
+            return
+        if ch == "\x04" and not self.input:     # Ctrl-D on an empty line closes the tab
+            self.quit = True
+            return
+        if ch == "\x14":                        # Ctrl-T: thinking shown or folded
+            b.show_thinking = not b.show_thinking
+            b.touch()
+            return
+        if ch in ("\t", 9):
+            self.cycle(1)
+            return
+        if ch == curses.KEY_BTAB:
+            self.cycle(-1)
+            return
+        if ch in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+            self.page(-1 if ch == curses.KEY_PPAGE else 1)
+            return
+        if ch == curses.KEY_END and not self.input:
+            self.scroll[self.focus] = 0
+            b.touch()
+            return
+        if ch in ("\n", "\r", curses.KEY_ENTER, 10, 13):
+            if self.more_pending():             # a paste: Enter inside it is a new line, not "send"
+                self.insert("\n")
+                return
+            text, self.input, self.cursor, self.hpos = self.input, "", 0, None
+            self.submit(text)
+            return
+        if ch in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, 8):
+            if self.cursor:
+                self.input = self.input[:self.cursor - 1] + self.input[self.cursor:]
+                self.cursor -= 1
+            return
+        if ch == curses.KEY_DC:
+            self.input = self.input[:self.cursor] + self.input[self.cursor + 1:]
+            return
+        if ch == curses.KEY_LEFT:
+            self.cursor = max(0, self.cursor - 1)
+            return
+        if ch == curses.KEY_RIGHT:
+            self.cursor = min(len(self.input), self.cursor + 1)
+            return
+        if ch in (curses.KEY_HOME, "\x01"):
+            self.cursor = 0
+            return
+        if ch in (curses.KEY_END, "\x05"):
+            self.cursor = len(self.input)
+            return
+        if ch == "\x15":                        # Ctrl-U
+            self.input, self.cursor = "", 0
+            return
+        if ch in (curses.KEY_UP, curses.KEY_DOWN):
+            if "\n" in self.input or not self.history:
+                self.page(-1 if ch == curses.KEY_UP else 1, lines=1)
+                return
+            if self.hpos is None:
+                self.hpos = len(self.history)
+            self.hpos = max(0, min(len(self.history), self.hpos + (-1 if ch == curses.KEY_UP else 1)))
+            self.input = self.history[self.hpos] if self.hpos < len(self.history) else ""
+            self.cursor = len(self.input)
+            return
+        if isinstance(ch, str) and (ch.isprintable() or ch == "\n"):
+            self.insert(ch)
+
+    def insert(self, text):
+        self.input = self.input[:self.cursor] + text + self.input[self.cursor:]
+        self.cursor += len(text)
+
+    def more_pending(self):
+        self.scr.nodelay(True)
+        try:
+            ch = self.scr.get_wch()
+        except curses.error:
+            ch = None
+        finally:
+            self.scr.nodelay(False)
+            self.scr.timeout(100)
+        if ch is None:
+            return False
+        curses.unget_wch(ch)
+        return True
+
+    def cycle(self, step):
+        h, w = self.scr.getmaxyx()
+        order = list(PANES)
+        self.focus = order[(order.index(self.focus) + step) % len(order)]
+        self.b.touch()
+
+    def page(self, direction, lines=None):
+        region = self.regions.get(self.focus)
+        amount = lines or max(3, (region[2] - 3) if region else 10)
+        if self.focus in ("chat", "live"):
+            self.scroll[self.focus] = max(0, self.scroll[self.focus] - direction * amount)
+        else:
+            self.scroll[self.focus] = max(0, self.scroll[self.focus] + direction * amount)
+        self.b.touch()
+
+    def mouse(self):
+        try:
+            _, mx, my, _, state = curses.getmouse()
+        except curses.error:
+            return
+        if self.tabs and my == getattr(self, "tab_y", -1):
+            for x0, x1, pane in self.tabs:
+                if x0 <= mx < x1:
+                    self.focus = pane
+                    self.b.touch()
+            return
+        wheel_up = state & curses.BUTTON4_PRESSED
+        wheel_down = state & getattr(curses, "BUTTON5_PRESSED", 0x200000)
+        for pane, (y, x, h, w) in self.regions.items():
+            if y <= my < y + h and x <= mx < x + w:
+                if wheel_up or wheel_down:
+                    before = self.focus
+                    self.focus = pane
+                    self.page(-1 if wheel_up else 1, lines=3)
+                    self.focus = before
+                else:
+                    self.focus = pane
+                self.b.touch()
+                return
+
+    # ---- the loop -----------------------------------------------------------------------------------------------
+    def run(self):
+        self.start()
+        last = 0.0
+        while not self.quit:
+            now = time.time()
+            if self.b.changed or now - last > 0.25:
+                self.draw()
+                last = now
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                ch = "\x03"
+            self.key(ch)
+            self.b.touch()
+
+
+def gh_state():
+    gh = shutil.which("gh")
+    if not gh:
+        return ("off", "gh isn't installed")
+    try:
+        done = subprocess.run([gh, "auth", "status", "--hostname", "github.com"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ("warn", "gh didn't answer")
+    text = done.stdout + done.stderr
+    account = re.search(r"account (\S+)", text)
+    if done.returncode == 0:
+        return ("ok", "signed in with your gh login" + (f" ({account.group(1)})" if account else "") + " · lists and clones repos")
+    return ("off", "not signed in (gh auth login in a Shell tab): /projects shows only local projects")
+
+
+def recent_jobs(n):
+    try:
+        names = sorted((x for x in os.listdir(A.JOBS_DIR) if os.path.isdir(os.path.join(A.JOBS_DIR, x))), reverse=True)
+    except OSError:
+        return []
+    out = []
+    for name in names[:n]:
+        try:
+            with open(os.path.join(A.JOBS_DIR, name, "job.json"), encoding="utf-8") as fh:
+                out.append((name, json.load(fh)))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def nearest(hexv, colours):
+    """The terminal colour closest to #rrggbb (the 256-colour cube and greys, or the 8 basic ones)."""
+    r, g, b = int(hexv[1:3], 16), int(hexv[3:5], 16), int(hexv[5:7], 16)
+    if colours >= 256:
+        steps = [0, 95, 135, 175, 215, 255]
+
+        def idx(v):
+            return min(range(6), key=lambda i: abs(steps[i] - v))
+        cube = 16 + 36 * idx(r) + 6 * idx(g) + idx(b)
+        cr, cg, cb = steps[idx(r)], steps[idx(g)], steps[idx(b)]
+        grey = max(0, min(23, round((r + g + b) / 3 - 8) // 10))
+        gv = 8 + grey * 10
+        if (gv - r) ** 2 + (gv - g) ** 2 + (gv - b) ** 2 < (cr - r) ** 2 + (cg - g) ** 2 + (cb - b) ** 2:
+            return 232 + grey
+        return cube
+    basic = [(0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0), (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229)]
+    return min(range(8), key=lambda i: sum((a - c) ** 2 for a, c in zip(basic[i], (r, g, b))))
+
+
+HELP = f"""Type a message and press Enter. While something runs you can keep typing: it waits its turn.
+  /big <job>        split a big job into sub-agents (Tasks and Live show them working)
+  /projects         your projects, and your GitHub repos that aren't cloned here yet
+  /project [name]   pick a project (or owner/repo to clone one): the chat sees it, and /big can change its code
+                    in its own copy (none = text only)
+  /read <file>      show the model a file from the project      /git <log|diff|show|…>  read-only git output
+  /merge            bring the last code job's branch into the project (/discard throws it away)
+  /new              start a new conversation (the old one is kept)
+  /model [name]     show or switch the model          /pull [name]  download one ({A.BLACKHAT_PULL} if no name)
+  /done             give the GPU back to {A.MAIN_MODEL} now
+  /stop or Esc      stop what is running              /quit  close this tab (Alt+7 opens it again)
+Panes: Tab / Shift-Tab or a click picks one; PgUp/PgDn or the wheel scrolls; End follows the bottom again.
+Ctrl-T shows or folds the model's thinking. This tab never hands anything to Claude or the cloud."""
+
+
+def main():
+    if any(flag in sys.argv for flag in ("--panel", "--gpu-timer", "--release-gpu")) or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if "--blackhat" not in sys.argv:
+            sys.argv.append("--blackhat")
+        A.main()
+        return
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    board = Board()
+    holder = {}
+
+    def closing(*_):   # the tab's window was closed: the GPU timer carries on in its own helper
+        app = holder.get("app")
+        if app:
+            app.swap.hand_off()
+        os._exit(0)
+    signal.signal(signal.SIGHUP, closing)
+    signal.signal(signal.SIGTERM, closing)
+
+    def run(stdscr):
+        app = holder["app"] = App(stdscr, board)
+        app.run()
+    try:
+        curses.wrapper(run)
+    finally:
+        app = holder.get("app")
+        if app:
+            A.STOP.set()
+            app.swap.hand_off()
+
+
+if __name__ == "__main__":
+    main()

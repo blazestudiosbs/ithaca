@@ -1,0 +1,189 @@
+"""The Blackhat screen: what the sub-agents' output means, how a job's events become the Tasks and Live panes,
+and the text layout it draws with."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BIN = Path(__file__).resolve().parent.parent / "bin"
+
+
+def load_blackhat(state):
+    env = {"XDG_STATE_HOME": state, "ITHACA_MAIN_MODEL": "qwen3.5:9b", "ITHACA_OLLAMA_URL": ""}
+    with patch.object(sys, "argv", ["ith-blackhat"]), patch.dict(os.environ, env):
+        loader = importlib.machinery.SourceFileLoader("ith_blackhat", str(BIN / "ith-blackhat"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+    return module
+
+
+class FakeJob:
+    def __init__(self, steps, branch=""):
+        self.id = "20261208-120000"
+        self.record = {"steps": steps, "copy": {"branch": branch} if branch else {}}
+
+
+class BlackhatTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bh = load_blackhat(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_it_runs_on_ith_ask_in_blackhat_mode(self):
+        self.assertTrue(self.bh.A.BLACKHAT)
+        self.assertTrue(self.bh.A.ASK_DIR.endswith("blackhat"))
+
+    def test_opencode_lines_are_read_as_actions(self):
+        c = self.bh.classify
+        self.assertEqual(c("→ Read calc.py")[0], "read")
+        self.assertEqual(c("← Edit calc.py")[0], "edit")
+        self.assertEqual(c("✗ Edit calc.py failed")[0], "fail")
+        self.assertEqual(c("$ python3 -m unittest")[0], "cmd")
+        self.assertEqual(c("$ npm test   (Blackhat's own check)")[0], "check")
+        self.assertEqual(c("+    return a + b")[0], "add")
+        self.assertEqual(c("-    return a - b")[0], "del")
+        self.assertEqual(c("> build · huihui_ai/qwen3-abliterated:8b")[0], "turn")
+        self.assertEqual(self.bh.action("edit", "← Edit calc.py"), "Edit calc.py")
+        self.assertEqual(self.bh.action("check", "$ npm test   (Blackhat's own check)"), "running npm test")
+
+    def test_thinking_lasts_until_the_next_tool_or_blank_line(self):
+        c, state, kinds = self.bh.classify, False, []
+        for line in ("Thinking: the add function subtracts,", "so I change it.", "→ Read calc.py", "plain text"):
+            kind, state = c(line, state)
+            kinds.append(kind)
+        self.assertEqual(kinds, ["think", "think", "read", "text"])
+        self.assertFalse(self.bh.A.is_thinking("", True))
+
+    def test_a_job_becomes_agents_with_states_actions_and_checks(self):
+        board = self.bh.Board()
+        job = FakeJob([{"title": "Notes", "kind": "text"}, {"title": "Fix add", "kind": "code"}], "ithaca/blackhat-x")
+        board.on_job(job, {"t": "job", "goal": "fix it", "steps": ["Notes", "Fix add"], "at": 100.0})
+        self.assertEqual([s["status"] for s in board.job["steps"]], ["waiting", "waiting"])
+        board.on_job(job, {"t": "step", "i": 0, "n": 2, "title": "Notes", "kind": "text", "model": "dolphin3:8b"})
+        board.on_job(job, {"t": "think", "s": "hmm, "})
+        board.on_job(job, {"t": "think", "s": "let me see"})
+        board.on_job(job, {"t": "text", "s": "the notes\n"})
+        board.on_job(job, {"t": "stepdone", "i": 0, "ok": True, "why": ""})
+        board.on_job(job, {"t": "step", "i": 1, "n": 2, "title": "Fix add  [code]", "kind": "code", "model": "coder"})
+        self.assertIn("Sub-agent 2/2", board.activity)
+        board.on_job(job, {"t": "text", "s": "→ Read calc.py\n← Edit calc.py\n"})
+        step = board.job["steps"][1]
+        self.assertEqual(step["status"], "running")
+        self.assertEqual(step["last"], "Edit calc.py")
+        self.assertEqual([k for k, _ in step["actions"]], ["read", "edit"])
+        board.on_job(job, {"t": "check", "i": 1, "cmd": "python3 -m unittest", "state": "failed", "attempt": 1})
+        board.on_job(job, {"t": "check", "i": 1, "cmd": "python3 -m unittest", "state": "passed", "attempt": 2})
+        board.on_job(job, {"t": "stepdone", "i": 1, "ok": True, "why": ""})
+        board.on_job(job, {"t": "end", "status": "done"})
+        self.assertEqual(board.job["status"], "done")
+        self.assertEqual(board.job["steps"][1]["check"], ("python3 -m unittest", "passed", 2))
+        self.assertEqual(board.job["branch"], "ithaca/blackhat-x")
+        live = [text for _, text in board.live]
+        self.assertIn("✻ hmm, let me see", live)                 # thinking kept together on its own line
+        self.assertIn("the notes", live)
+        self.assertTrue(any("Sub-agent 2/2: Fix add" in line for line in live))
+
+    def test_a_stopped_job_marks_the_unfinished_agents(self):
+        board = self.bh.Board()
+        job = FakeJob([{"title": "a"}, {"title": "b"}, {"title": "c"}])
+        board.on_job(job, {"t": "job", "goal": "g", "steps": ["a", "b", "c"]})
+        board.on_job(job, {"t": "step", "i": 0, "n": 3, "title": "a"})
+        board.on_job(job, {"t": "end", "status": "stopped"})
+        self.assertEqual([s["status"] for s in board.job["steps"]], ["stopped", "skipped", "skipped"])
+
+    def test_a_screen_problem_never_stops_the_job(self):
+        A = self.bh.A
+        events = []
+        A.JobLog.listeners[:] = [lambda job, ev: 1 / 0, lambda job, ev: events.append(ev["t"])]
+        try:
+            job = A.JobLog("goal", [{"title": "a", "task": "x"}])
+            job.emit(t="text", s="hi")
+            job.finish("done")
+        finally:
+            A.JobLog.listeners[:] = []
+        self.assertEqual(events, ["job", "text", "end"])
+        with open(os.path.join(job.dir, "events.jsonl")) as fh:
+            self.assertEqual([json.loads(line)["t"] for line in fh], ["job", "text", "end"])
+
+    def test_text_fits_the_cells_it_takes(self):
+        bh = self.bh
+        self.assertEqual(bh.width("ab✓"), 3)
+        self.assertEqual(bh.width("日本"), 4)
+        self.assertEqual(bh.cut("hello world", 6), "hello…")
+        self.assertEqual(bh.cut("日本語", 5), "日本…")
+        for line in bh.wrap("a fairly long sentence that has to wrap at a narrow phone width", 20, "  ", "    "):
+            self.assertLessEqual(bh.width(line), 20)
+
+    def test_replies_are_drawn_with_light_markdown(self):
+        lines = self.bh.markdown_lines("## Title\n\nSome **bold** and `code`.\n- item\n```\nx = 1\n```", 40)
+        texts = [t for t, _, _ in lines]
+        self.assertEqual(texts[0], "⏺ Title")
+        self.assertIn("  Some bold and code.", texts)
+        self.assertIn("  • item", texts)
+        self.assertIn("  │ x = 1", texts)
+
+    def test_typed_text_wraps_into_input_lines(self):
+        lines = self.bh.App.input_lines("abcdefghij\nxy", 4)
+        self.assertEqual(lines, ["abcd", "efgh", "ij", "xy"])
+
+    def test_theme_colours_map_to_the_terminal(self):
+        self.assertEqual(self.bh.nearest("#ff0000", 256), 196)
+        self.assertEqual(self.bh.nearest("#808080", 256), 244)
+        self.assertEqual(self.bh.nearest("#00cd00", 8), 2)
+
+    def test_earlier_jobs_are_listed_newest_first(self):
+        A = self.bh.A
+        for name, goal in (("20261201-010101", "old"), ("20261202-010101", "new")):
+            os.makedirs(os.path.join(A.JOBS_DIR, name))
+            with open(os.path.join(A.JOBS_DIR, name, "job.json"), "w") as fh:
+                json.dump({"goal": goal, "status": "done"}, fh)
+        self.assertEqual([r["goal"] for _, r in self.bh.recent_jobs(5)], ["new", "old"])
+
+
+class StopTests(unittest.TestCase):
+    """Esc on the screen sets ith-ask's STOP: a reply and the project's check both end at their next chance."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.A = load_blackhat(self.tmp.name).A
+
+    def tearDown(self):
+        self.A.STOP.clear()
+        self.tmp.cleanup()
+
+    def test_a_streamed_reply_stops(self):
+        A = self.A
+
+        class Reply:
+            def __iter__(self):
+                A.STOP.set()
+                yield json.dumps({"message": {"content": "partial"}}).encode()
+
+            def close(self):
+                pass
+        with patch.object(A, "call", lambda *a, **k: Reply()):
+            with self.assertRaises(KeyboardInterrupt):
+                A.stream_to("m", [], lambda piece: None)
+
+    def test_a_check_is_killed(self):
+        A = self.A
+        A.STOP.set()
+        with self.assertRaises(KeyboardInterrupt):
+            A.run_check(self.tmp.name, ["sleep", "30"])
+
+    def test_a_check_still_reports_its_result(self):
+        ok, out = self.A.run_check(self.tmp.name, ["sh", "-c", "echo fine; exit 1"])
+        self.assertFalse(ok)
+        self.assertEqual(out, "fine")
+
+
+if __name__ == "__main__":
+    unittest.main()

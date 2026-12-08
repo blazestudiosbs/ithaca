@@ -258,7 +258,7 @@ class CodeSubAgentTests(unittest.TestCase):
                         patch.object(self.ask, "make_copy", self.make_copy),
                         patch.object(self.ask, "open_panel", lambda d: True),
                         patch.object(self.ask, "system_prompt", lambda: "SYSTEM"),
-                        patch.object(self.ask, "stream_to", lambda m, msgs, on: "combined"),
+                        patch.object(self.ask, "stream_to", lambda m, msgs, on, on_think=None: "combined"),
                         patch("builtins.print", lambda *a, **k: None)]
         for p in self.patches:
             p.start()

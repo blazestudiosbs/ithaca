@@ -28,7 +28,7 @@ make_fixed() { # group -> window id
   case "$1" in
     agents)  id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n agents abtop) ;;
     ask)     id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n ask /opt/ithaca/bin/ith-ask) ;;
-    blackhat) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n blackhat /opt/ithaca/bin/ith-ask --blackhat) ;;
+    blackhat) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n blackhat /opt/ithaca/bin/ith-blackhat) ;;
     sidecar) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n sidecar -c "$(ith_proj_dir "$(cat "$ITH_STATE/last_project" 2>/dev/null)")" sidecar) ;;
     *)       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n shell -e ITH_GREET=1) ;;
   esac
