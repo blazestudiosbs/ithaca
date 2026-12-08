@@ -16,7 +16,11 @@ Wide screens show Chat beside Tasks and Live; narrow ones (a phone) show one at 
 Tab / Shift-Tab or a click picks a pane, PgUp/PgDn or the mouse wheel scrolls it, End follows the bottom again.
 Jobs and replies run in the background, so the screen and the chat stay usable: messages typed while a job runs
 wait their turn (shown under Tasks). Esc or Ctrl-C stops what is running. Questions (run these sub-agents? allow
-this command?) show above the input and take y or n.
+this command? bring the work in?) show above the input and take y or n.
+
+With a project picked, the chat never offers to walk you through changes: a reply that ends with "DO: <task>" runs
+straight away as a code job (planned, done, run and tested in the job's copy of the project), what really changed
+goes back into the chat, and one question brings the work into the project.
 
 The commands, models, GPU swap and sub-agents are ith-ask's (ith-ask --blackhat is the plain-terminal version).
 """
@@ -349,6 +353,7 @@ class App:
         self.setup_curses()
         A.say = lambda text, key="ITH_MUTED": self.b.note(text, key.replace("ITH_", ""))
         A.confirm = self.ask
+        A.HANDOFF = True   # replies may end with "DO: <task>", which runs as a code job
         A.JobLog.listeners.append(self.b.on_job)
         self.swap.watch(on_release=lambda m: self.b.note(f"Blackhat went quiet: {m} unloaded, {A.MAIN_MODEL} is "
                                                         "back on the GPU.", "DIM"))
@@ -673,6 +678,7 @@ class App:
                 self.messages += [{"role": "user", "content": goal}, {"role": "assistant", "content": reply}]
                 A.save(self.messages)
                 b.chat.append({"kind": "reply", "text": reply})
+                self.offer_merge()
             return
         if q.startswith("/"):
             b.note(f"There's no {q.split()[0]} command. /help lists them.", "AMBER")
@@ -712,6 +718,62 @@ class App:
             return ""
         self.focus_live_if_narrow()
         return A.run_job(model, goal, steps, self.swap, self.budget, project, quiet=True)
+
+    def do(self, model, task):
+        """A reply's "DO: <task>": planned and run straight away by the code sub-agents (they edit, run the code and
+        the tests, and fix what fails, in a copy of the project); what really happened goes back into the chat."""
+        b, project = self.b, A.current_project()
+        if not project:
+            b.note("Pick a project first (/project <name>), then ask again.", "AMBER")
+            return
+        waiting = A.last_job()
+        if waiting.get("project"):
+            if not A.confirm(f"Earlier work is waiting on {waiting.get('branch')}. Bring it into "
+                             f"{waiting.get('project')} first, then run this?"):
+                b.note("Not run: /merge or /discard the waiting work, then ask again.", "DIM")
+                return
+            text, ok = A.merge_job(waiting)
+            b.note(text, "GREEN" if ok else "AMBER")
+            if not ok:
+                return
+        if not A.has_tools(A.CODE_MODEL):
+            b.note(f"Code work needs {A.CODE_MODEL}, which isn't installed (or can't use tools): /pull {A.CODE_MODEL}.", "AMBER")
+            return
+        self.swap.begin(model)
+        b.busy(f"Planning: {task[:80]}")
+        try:
+            steps = [s for s in A.plan_job(model, task, project) if s.get("task")]
+        except KeyboardInterrupt:
+            raise
+        except Exception:  # noqa: BLE001  planning is a nicety: one code step does it all
+            steps = []
+        finally:
+            self.swap.end()
+        if not any(s.get("kind") == "code" for s in steps):
+            steps = [{"title": cut(task, 55), "kind": "code", "task": task}]
+        with b.lock:
+            b.plan = None
+        b.note(f"Doing it in a copy of {project} ({len(steps)} step{'s' if len(steps) > 1 else ''}); Tasks and Live "
+               "show the work, Esc stops it.", "ACCENT2")
+        self.focus_live_if_narrow()
+        report = A.run_job(model, task, steps, self.swap, self.budget, project, quiet=True)
+        if not report:
+            return
+        with b.lock:
+            b.chat.append({"kind": "reply", "text": report})
+        if self.messages and self.messages[-1]["role"] == "assistant":   # the chat knows what really happened
+            self.messages[-1]["content"] += "\n\n(What was done:)\n" + report
+            A.save(self.messages)
+        self.offer_merge()
+
+    def offer_merge(self):
+        """After code work: one question to bring it into the project (it stays on its branch otherwise)."""
+        record = A.last_job()
+        if not record.get("project"):
+            return
+        if A.confirm(f"Bring the work into {record['project']} now? (n keeps it on {record.get('branch')} for /merge)"):
+            text, ok = A.merge_job(record)
+            self.b.note(text, "GREEN" if ok else "AMBER")
 
     def focus_live_if_narrow(self):
         h, w = self.scr.getmaxyx()
@@ -787,6 +849,9 @@ class App:
             self.messages.pop()
         A.save(self.messages)
         b.touch()
+        found = A.DO_LINE.findall(reply) if reply else []
+        if found:
+            self.do(model, found[-1])
 
     # ---- the last job, when nothing runs ------------------------------------------------------------------------
     def load_last_job(self):

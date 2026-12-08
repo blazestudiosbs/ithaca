@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -151,6 +152,56 @@ class BlackhatTests(unittest.TestCase):
         when = self.bh.job_time("20261202-010101", {"goal": "new"})
         self.assertEqual(time.strftime("%Y%m%d-%H%M%S", time.localtime(when)), "20261202-010101")
         self.assertEqual(self.bh.job_time("x", {"ended": 5.0}), 5.0)
+
+
+class HandOffTests(unittest.TestCase):
+    """The chat doesn't offer walkthroughs: with a project picked it ends a reply with "DO: <task>", and the screen
+    runs that as a code job straight away."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bh = load_blackhat(self.tmp.name)
+        self.A = self.bh.A
+        os.makedirs(os.path.join(self.tmp.name, "projects", "demo"))
+
+    def tearDown(self):
+        self.A.HANDOFF = False
+        self.tmp.cleanup()
+
+    def test_the_rules_are_only_given_on_the_screen_and_say_to_pick_a_project(self):
+        A = self.A
+        with patch.object(A, "current_project", lambda: "demo"), patch.object(A, "project_brief", lambda n: "brief"):
+            self.assertNotIn("DO:", A.system_prompt())          # the plain terminal can't run it
+            A.HANDOFF = True
+            prompt = A.system_prompt()
+        self.assertIn("never explain how to do it yourself or offer to walk them through it", prompt)
+        self.assertIn("DO: <the complete task", prompt)
+        with patch.object(A, "current_project", lambda: ""):
+            self.assertIn("/project <name>", A.system_prompt())
+
+    def test_a_do_line_is_found_at_the_end_of_a_reply(self):
+        reply = "I'll fix it.\nDO: Make add() return a + b and run the tests.  "
+        self.assertEqual(self.A.DO_LINE.findall(reply), ["Make add() return a + b and run the tests."])
+        self.assertEqual(self.A.DO_LINE.findall("Just an answer about DO: things"), [])
+
+    def test_a_do_line_runs_the_job_and_the_chat_learns_what_happened(self):
+        A, bh = self.A, self.bh
+        app = bh.App.__new__(bh.App)
+        app.b, app.swap, app.budget = bh.Board(), unittest.mock.Mock(), 20000
+        app.messages = [{"role": "user", "content": "fix add"}, {"role": "assistant", "content": "I'll fix it.\nDO: fix add"}]
+        app.focus_live_if_narrow = lambda: None
+        ran, asked = [], []
+        with patch.object(A, "current_project", lambda: "demo"), patch.object(A, "last_job", lambda: {}), \
+                patch.object(A, "has_tools", lambda m: True), patch.object(A, "plan_job", lambda m, g, p: []), \
+                patch.object(A, "save", lambda m: None), patch.object(A, "confirm", lambda q: asked.append(q) or False), \
+                patch.object(A, "run_job", lambda *a, **k: ran.append((a, k)) or "What changed: calc.py; tests passed"):
+            app.do("coder", "fix add")
+        (model, goal, steps, *_), kwargs = ran[0]
+        self.assertEqual(goal, "fix add")
+        self.assertEqual(steps, [{"title": "fix add", "kind": "code", "task": "fix add"}])   # no plan: one code step
+        self.assertTrue(kwargs["quiet"])
+        self.assertEqual(asked, [])                                   # it ran without asking first
+        self.assertIn("tests passed", app.messages[-1]["content"])    # the chat sees what really happened
 
 
 class StopTests(unittest.TestCase):

@@ -288,6 +288,12 @@ class CodeSubAgentTests(unittest.TestCase):
         self.assertNotIn("make docs *", shell)            # allowed exactly as written
         self.assertEqual(shell["sudo *"], "deny")
         self.assertEqual(list(shell)[-1], "* sudo *")       # the deny comes last, so it wins
+        for cmd in ("python3 *", "node *", "make *", "mkdir *", "rm *"):   # it runs its code and handles files
+            self.assertEqual(shell[cmd], "allow", cmd)
+        keys = list(shell)
+        for cmd in ("curl *", "git push *", "ssh *", "rm -rf ~ *", "docker *", "* curl *"):   # never, whatever came before
+            self.assertEqual(shell[cmd], "deny", cmd)
+            self.assertGreater(keys.index(cmd), keys.index("rm *"), cmd)
 
     def test_only_plain_single_commands_are_offered(self):
         self.assertTrue(self.ask.approvable("pip install requests"))
