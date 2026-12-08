@@ -555,5 +555,50 @@ class ProjectsAndRepos(unittest.TestCase):
         self.assertEqual(self.ask.git(self.demo, "branch", "--list").stdout.split(), ["*", "main"])
 
 
+class Screen(unittest.TestCase):
+    """The Blackhat screen: like Claude's, replies under a ⏺ marker, kept inside the margin, with a summary."""
+    def setUp(self):
+        self.ask = load_ask()
+        self.out = []
+        patch("builtins.print", lambda *a, **k: self.out.append(" ".join(map(str, a)))).start()
+        patch.object(self.ask, "cols", lambda: 40).start()
+
+    def tearDown(self):
+        patch.stopall()
+
+    def plain(self):
+        import re
+        return [re.sub(r"\033\[[0-9;]*[A-Za-z]", "", line) for line in self.out]
+
+    def test_a_live_reply_starts_with_the_marker_and_wraps_inside_the_margin(self):
+        with patch.object(self.ask.sys, "stdout") as stdout:
+            r = self.ask.Renderer(live=True)
+            r.feed("Hello **there**\n- a list item long enough that it has to wrap on a phone screen\nend")
+            r.end()
+        lines = self.plain()
+        self.assertEqual(lines[0], "⏺ Hello there")
+        self.assertTrue(lines[1].startswith("  • a list"))
+        self.assertTrue(lines[2].startswith("    "))                  # hangs under the item's text
+        self.assertTrue(all(len(l) <= 40 for l in lines), lines)
+        self.assertEqual(lines[-1], "  end")
+        self.assertTrue(stdout.write.called)                           # words were shown as they came
+
+    def test_the_old_renderer_is_unchanged_for_ask(self):
+        r = self.ask.Renderer()
+        r.feed("Hello\n")
+        self.assertEqual(self.plain(), ["  Hello"])
+
+    def test_a_box_never_spills_past_its_width(self):
+        rows = self.ask.box([("x" * 100, "ITH_TEXT"), ("short", "ITH_DIM", True)], 30)
+        import re
+        plain = [re.sub(r"\033\[[0-9;]*m", "", r) for r in rows]
+        self.assertEqual({len(r) for r in plain}, {30})
+        self.assertTrue(plain[1].endswith("… │"))
+
+    def test_the_summary_says_time_tokens_and_speed(self):
+        self.ask.footer(time.time() - 5, {"eval_count": 40, "eval_duration": 2_000_000_000})
+        self.assertEqual(self.plain(), ["  ⎿ 5s · 40 tokens · 20 tokens/s"])
+
+
 if __name__ == "__main__":
     unittest.main()

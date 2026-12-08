@@ -17,6 +17,7 @@ Next project in this tab	ith-go cycle 1
 Previous project in this tab	ith-go cycle -1
 Bring this agent's work into the project	ith-merge in
 Update this agent from the project	ith-merge update
+Rebuild Ithaca so its own changes go live (restarts every window)	tmux new-window -n rebuild "ith-host deploy-ithaca; read -rsn1 -p 'Press any key'"
 Stop the agent in this tab	ith-go stop
 Hide or show the shortcut bar	ith-go keys
 Change the colour theme	ith-theme pick

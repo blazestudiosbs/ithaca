@@ -226,21 +226,48 @@ def trim(messages, budget):
 # ---- output -------------------------------------------------------------------------------------------------
 
 class Renderer:
-    """Prints a streamed reply line by line with light markdown: headings, bold, inline code, code blocks."""
+    """Prints a streamed reply with light markdown: headings, bold, inline code, code blocks.
 
-    def __init__(self):
-        self.buf, self.in_code = "", False
+    live=True (the Blackhat screen): words appear as they arrive, and each finished line is redrawn with its
+    formatting; the reply's first line carries the ⏺ marker, like Claude's screen."""
+
+    def __init__(self, live=False):
+        self.buf, self.in_code, self.live, self.shown, self.first = "", False, live, 0, live
 
     def feed(self, text):
         self.buf += text
         while "\n" in self.buf:
             line, self.buf = self.buf.split("\n", 1)
+            self.erase_partial()
             self.line(line)
+        if self.live and len(self.buf) > self.shown:
+            if not self.shown:
+                sys.stdout.write(self.lead() + fg("ITH_TEXT"))
+            sys.stdout.write(self.buf[self.shown:])
+            sys.stdout.flush()
+            self.shown = len(self.buf)
 
     def end(self):
         if self.buf:
+            self.erase_partial()
             self.line(self.buf)
         self.buf = ""
+
+    def lead(self):
+        return (fg("ITH_ACCENT", bold=True) + "⏺ " + RESET) if self.first else "  "
+
+    def erase_partial(self):
+        """Takes back the raw words shown for the line being written, so the finished line replaces them."""
+        if not self.shown:
+            return
+        rows = (2 + self.shown - 1) // max(10, cols())
+        sys.stdout.write((f"\033[{rows}A" if rows else "") + "\r\033[J" + RESET)
+        self.shown = 0
+
+    def emit(self, text):
+        print(self.lead() + text + RESET)
+        if self.first and text.strip():
+            self.first = False
 
     def line(self, line):
         if line.strip().startswith("```"):
@@ -252,15 +279,169 @@ class Renderer:
             return
         m = re.match(r"^(#{1,6})\s+(.*)", line)
         if m:
-            print(fg("ITH_ACCENT2", bold=True) + "  " + m.group(2) + RESET)
+            self.emit(fg("ITH_ACCENT2", bold=True) + m.group(2))
             return
-        line = re.sub(r"\*\*(.+?)\*\*", lambda x: "\033[1m" + x.group(1) + "\033[22m", line)
-        line = re.sub(r"`([^`]+)`", lambda x: fg("ITH_CYAN") + x.group(1) + fg("ITH_TEXT"), line)
         line = re.sub(r"^(\s*)[-*] ", r"\1• ", line)
-        print(fg("ITH_TEXT") + "  " + line + RESET)
+        pieces = [line]
+        if self.live and len(line) > cols() - 3:   # wrap inside the margin, lists hanging under their text
+            import textwrap
+            hang = re.match(r"^(\s*(?:• |\d+[.)] )?)", line).group(1)
+            pieces = textwrap.wrap(line, max(20, cols() - 3), subsequent_indent=" " * len(hang),
+                                   break_on_hyphens=False) or [line]
+        for piece in pieces:
+            piece = re.sub(r"\*\*(.+?)\*\*", lambda x: "\033[1m" + x.group(1) + "\033[22m", piece)
+            piece = re.sub(r"`([^`]+)`", lambda x: fg("ITH_CYAN") + x.group(1) + fg("ITH_TEXT"), piece)
+            self.emit(fg("ITH_TEXT") + piece)
+
+
+# ---- the Blackhat screen: laid out like Claude's (welcome box, framed input, live activity) -----------------
+
+def cols():
+    return shutil.get_terminal_size((80, 24)).columns
+
+
+def live_screen():
+    return BLACKHAT and sys.stdout.isatty() and sys.stdin.isatty()
+
+
+def box(rows, width):
+    """A rounded box; rows are (text, colour key[, bold]). Text is cut to fit, never wrapped."""
+    inner = max(4, width - 4)
+    out = [fg("ITH_LINE") + "╭" + "─" * (width - 2) + "╮" + RESET]
+    for row in rows:
+        text, key, bold = (row + (False,))[:3]
+        text = text if len(text) <= inner else text[:inner - 1] + "…"
+        out.append(fg("ITH_LINE") + "│ " + fg(key, bold=bold) + text.ljust(inner) + fg("ITH_LINE") + " │" + RESET)
+    out.append(fg("ITH_LINE") + "╰" + "─" * (width - 2) + "╯" + RESET)
+    return out
+
+
+def project_line(name):
+    path = project_path(name)
+    if not path:
+        return "none · /projects lists them"
+    if not os.path.exists(os.path.join(path, ".git")):
+        return name
+    try:
+        branch = git(path, "branch", "--show-current", timeout=5).stdout.strip() or "detached"
+        changed = len(git(path, "status", "--porcelain", timeout=10).stdout.splitlines())
+    except subprocess.TimeoutExpired:
+        return name
+    return f"{name} ({branch}{f', {changed} changed' if changed else ''})"
+
+
+def gpu_line():
+    try:
+        held = gpu_record().get("model") or ""
+    except OSError:
+        held = ""
+    return f"{held} (Blackhat's · /done)" if held else f"{MAIN_MODEL} (main model)"
+
+
+def welcome(model, asked):
+    width = min(cols(), 76)
+    rows = [("▓▒░  Blackhat", "ITH_ACCENT", True), ("uncensored · private · home models", "ITH_MUTED"), ("", "ITH_TEXT"),
+            (f"model    {model or 'home models not answering'}", "ITH_TEXT"),
+            (f"project  {project_line(current_project())}", "ITH_TEXT"),
+            (f"GPU      {gpu_line()}", "ITH_TEXT")]
+    if asked:
+        rows.append((f"chat     {asked} questions so far · /new", "ITH_TEXT"))
+    rows += [("", "ITH_TEXT"), ("/help · /projects · Ctrl-C stops", "ITH_DIM")]
+    print("\n".join(box(rows, width)))
+    print()
+
+
+def read_boxed(model):
+    """The input box under the conversation, like Claude's: type inside it; after Enter the box goes and the
+    message stays above as "> …"."""
+    width = min(cols(), 100)
+    line = fg("ITH_LINE") + "─" * (width - 2)
+    hint = f"  {current_project() or 'no project'} · {model or 'model picked on first message'} · /help"
+    sys.stdout.write(fg("ITH_LINE") + "╭" + line + "╮" + RESET + "\n" + fg("ITH_LINE") + "│" + " " * (width - 2) + "│"
+                     + RESET + "\n" + fg("ITH_LINE") + "╰" + line + "╯" + RESET + "\n" + fg("ITH_DIM")
+                     + hint[:width - 1] + RESET + "\033[2A\r")
+    sys.stdout.flush()
+    prompt = "\001" + fg("ITH_LINE") + "\002│ \001" + fg("ITH_ACCENT", bold=True) + "\002> \001" + RESET + "\002"
+    try:
+        first = input(prompt)
+    except (KeyboardInterrupt, EOFError):
+        sys.stdout.write("\r\033[2A\033[J")   # the box goes, the hint is left as it was
+        sys.stdout.flush()
+        raise
+    lines = [first]
+    while select.select([sys.stdin], [], [], 0.05)[0]:
+        more = sys.stdin.readline()
+        if not more:
+            break
+        lines.append(more.rstrip("\n"))
+    used = sum(1 + (4 + len(l)) // width for l in lines)   # rows the typed (and pasted) text took
+    sys.stdout.write(f"\033[{used + 1}A\r\033[J")
+    text = "\n".join(lines).strip()
+    if text:
+        for n, l in enumerate(text.splitlines()):
+            print(fg("ITH_MUTED", bold=True) + ("> " if n == 0 else "  ") + RESET + fg("ITH_MUTED") + l + RESET)
+        print()
+    sys.stdout.flush()
+    return text
+
+
+class Activity:
+    """The line that shows something is happening while nothing has been written yet:
+    "✻ Loading dolphin3:8b onto the GPU… (8s · Ctrl-C stops)"."""
+    FRAMES = "·✢✳✶✻✽✻✶✳✢"
+
+    def __init__(self, label):
+        self.label, self.started, self.done = label, time.time(), threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def run(self):
+        n = 0
+        while True:
+            text = f"{self.FRAMES[n % len(self.FRAMES)]} {self.label}… ({int(time.time() - self.started)}s · Ctrl-C stops)"
+            sys.stdout.write("\r\033[K" + fg("ITH_ACCENT") + text[:max(10, cols() - 1)] + RESET)
+            sys.stdout.flush()
+            n += 1
+            if self.done.wait(0.12):
+                return
+
+    def stop(self):
+        if not self.done.is_set():
+            self.done.set()
+            self.thread.join(1)
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+
+
+def waiting_label(model):
+    """Whether the model is already in memory (then it's just thinking) or has to be loaded first."""
+    try:
+        with call("/api/ps", timeout=3) as r:
+            loaded = [m.get("name") for m in json.load(r).get("models", [])]
+    except Exception:  # noqa: BLE001
+        loaded = [model]
+    return "Thinking" if model in loaded else f"Loading {model} onto the GPU"
+
+
+def footer(started, stats):
+    """After a reply: how long it took and how fast the model wrote."""
+    parts = [f"{time.time() - started:.0f}s"]
+    tokens, spent = stats.get("eval_count") or 0, (stats.get("eval_duration") or 0) / 1e9
+    if tokens:
+        parts.append(f"{tokens} tokens")
+        if spent > 0:
+            parts.append(f"{tokens / spent:.0f} tokens/s")
+    print(fg("ITH_DIM") + "  ⎿ " + " · ".join(parts) + RESET)
 
 
 def say(text, key="ITH_MUTED"):
+    if live_screen() and "\033" not in text:   # the Blackhat screen keeps notes inside its margin
+        import textwrap
+        text = "\n  ".join(textwrap.wrap(text, max(20, cols() - 3), break_on_hyphens=False,
+                                              break_long_words=False) or [""])
     print(fg(key) + "  " + text + RESET)
 
 
@@ -269,7 +450,9 @@ def ask_local(model, messages, budget):
             "messages": [{"role": "system", "content": system_prompt()}] + trim(messages, budget)}
     if BLACKHAT:   # never held for the server's long default: it gives the GPU back soon after Blackhat goes quiet
         body["keep_alive"] = BLACKHAT_IDLE + 300
-    out, r = Renderer(), None
+    live = live_screen()
+    out, r, stats, started = Renderer(live=live), None, {}, time.time()
+    activity = Activity(waiting_label(model)).start() if live else None
     try:
         try:
             r = call("/api/chat", body, timeout=300)
@@ -282,17 +465,28 @@ def ask_local(model, messages, budget):
         for raw in r:
             chunk = json.loads(raw or b"{}")
             piece = (chunk.get("message") or {}).get("content", "")
+            if piece and activity:
+                activity.stop()
             reply += piece
             out.feed(piece)
             if chunk.get("done"):
+                stats = chunk
                 break
+        if activity:
+            activity.stop()
         out.end()
+        if live:
+            footer(started, stats)
         return reply.strip()
     except KeyboardInterrupt:
+        if activity:
+            activity.stop()
         out.end()
         say("(stopped)", "ITH_DIM")
         return ""
     finally:
+        if activity:
+            activity.stop()
         if r is not None:
             r.close()
 
@@ -1388,7 +1582,15 @@ def chat(swap):
     messages = load()
     model, budget = "", 20000
     print()
-    if BLACKHAT:
+    if live_screen():
+        try:
+            model = default_model(list_models()) if URL else ""
+        except Exception:  # noqa: BLE001  laptop asleep: the box says so
+            model = ""
+        if model:
+            budget = context_chars(model)
+        welcome(model, len(messages) // 2)
+    elif BLACKHAT:
         say(fg("ITH_ACCENT", bold=True) + "▓▒░  Blackhat" + RESET + fg("ITH_MUTED") + "  uncensored, private, on your home models")
         say("Nothing here goes to Claude or the cloud · /help", "ITH_DIM")
         if current_project():
@@ -1396,12 +1598,13 @@ def chat(swap):
     else:
         say(fg("ITH_ACCENT", bold=True) + "◕‿◕  Ask anything" + RESET + fg("ITH_MUTED") + "  free, on your home models")
         say("/claude <question> for a harder one · /help", "ITH_DIM")
-    if messages:
+    if messages and not live_screen():
         say(f"Continuing your last conversation ({len(messages) // 2} questions). /new starts fresh.", "ITH_DIM")
-    print()
+    if not live_screen():
+        print()
     while True:
         try:
-            q = read_question()
+            q = read_boxed(model) if live_screen() else read_question()
         except KeyboardInterrupt:
             print()
             say("Type /quit to close this tab.", "ITH_DIM")
@@ -1557,7 +1760,8 @@ def chat(swap):
             print()
             continue
         messages.append({"role": "user", "content": q})
-        print()
+        if not live_screen():
+            print()
         if swap:
             swap.begin(model)
         try:
