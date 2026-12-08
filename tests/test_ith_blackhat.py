@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -146,6 +147,10 @@ class BlackhatTests(unittest.TestCase):
             with open(os.path.join(A.JOBS_DIR, name, "job.json"), "w") as fh:
                 json.dump({"goal": goal, "status": "done"}, fh)
         self.assertEqual([r["goal"] for _, r in self.bh.recent_jobs(5)], ["new", "old"])
+        # jobs from before the screen kept no times: their folder's name has one
+        when = self.bh.job_time("20261202-010101", {"goal": "new"})
+        self.assertEqual(time.strftime("%Y%m%d-%H%M%S", time.localtime(when)), "20261202-010101")
+        self.assertEqual(self.bh.job_time("x", {"ended": 5.0}), 5.0)
 
 
 class StopTests(unittest.TestCase):

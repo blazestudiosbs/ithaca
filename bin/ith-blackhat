@@ -248,7 +248,7 @@ class Board:
             if kind == "job":
                 self.plan = None
                 self.job = {"id": job.id, "goal": ev.get("goal", ""), "status": "running",
-                            "started": ev.get("at") or job.record.get("started") or time.time(),
+                            "started": ev.get("at") or job.record.get("started") or (None if job.record.get("old") else time.time()),
                             "steps": [{"title": s["title"], "kind": s.get("kind", "text"), "status": "waiting",
                                        "last": "", "actions": []} for s in job.record["steps"]],
                             "branch": (job.record.get("copy") or {}).get("branch", "")}
@@ -262,7 +262,8 @@ class Board:
                 i = ev["i"]
                 self.live_flush()
                 s = self.job["steps"][i]
-                s.update(status="running", started=ev.get("at") or time.time(), model=ev.get("model", ""), last="starting")
+                s.update(status="running", started=ev.get("at") or (None if job.record.get("old") else time.time()),
+                         model=ev.get("model", ""), last="starting")
                 self.job["current"] = i
                 self.job["branch"] = (job.record.get("copy") or {}).get("branch", "") or self.job.get("branch", "")
                 self.live.append(("head", ""))
@@ -281,7 +282,8 @@ class Board:
             elif kind == "stepdone":
                 self.live_flush(ev.get("i"))
                 s = self.job["steps"][ev["i"]]
-                s.update(status="done" if ev.get("ok") else "empty", ended=ev.get("at") or time.time(), why=ev.get("why", ""))
+                s.update(status="done" if ev.get("ok") else "empty", ended=ev.get("at") or (None if job.record.get("old") else time.time()),
+                         why=ev.get("why", ""))
                 s["last"] = "done" if ev.get("ok") else (ev.get("why") or "nothing came back")
                 self.job["current"] = None
             elif kind == "combine":
@@ -806,7 +808,7 @@ class App:
 
         class Old:
             id = names[-1]
-        Old.record = record
+        Old.record = dict(record, old=True)
         for ev in events:
             b.on_job(Old, ev)
         if b.job:
@@ -818,7 +820,7 @@ class App:
                     if s["status"] == "running":
                         s["status"] = "stopped"
             b.job["old"] = True
-            b.live_title = f"Last job ({ago(record.get('ended') or record.get('started') or os.path.getmtime(folder))})"
+            b.live_title = f"Last job ({ago(job_time(names[-1], record))})"
         b.busy("")
 
     # ---- drawing ------------------------------------------------------------------------------------------------
@@ -1000,17 +1002,17 @@ class App:
         if job:
             out.append(("", "TEXT", False))
             state = job["status"] + (" (earlier)" if job.get("old") else "")
-            took = clock((job.get("ended") or time.time()) - job["started"])
+            took = clock((job.get("ended") or time.time()) - job["started"]) if job.get("started") else ""
             colour = {"running": "ACCENT", "done": "GREEN"}.get(job["status"], "AMBER")
             out += [(p, colour, True) for p in wrap(f"Job: {job['goal']}", room, "", "     ")]
-            out.append((f"  {state} · {took}" + (f" · {job['branch']}" if job.get("branch") else ""), "DIM", False))
+            out.append((f"  {state}" + (f" · {took}" if took else "") + (f" · {job['branch']}" if job.get("branch") else ""), "DIM", False))
             nxt = None
             for n, s in enumerate(job["steps"]):
                 icon = {"done": "✓", "empty": "·", "running": SPIN[int(time.time() * 8) % len(SPIN)],
                         "stopped": "■", "skipped": "–"}.get(s["status"], "○")
                 colour = {"done": "GREEN", "empty": "AMBER", "running": "ACCENT", "stopped": "AMBER"}.get(s["status"], "MUTED")
                 spent = ""
-                if s.get("started"):
+                if s.get("started") and (s.get("ended") or s["status"] == "running"):
                     spent = " " + clock((s.get("ended") or time.time()) - s["started"])
                 out += [(p, colour, s["status"] == "running") for p in
                         wrap(f"{icon} {n + 1}. {s['title']}  [{s['kind']}]{spent}", room, "", "     ")]
@@ -1052,7 +1054,7 @@ class App:
             out.append(("Earlier jobs", "ACCENT2", True))
             for name, rec in history:
                 icon = {"done": "✓", "failed": "✗", "stopped": "■"}.get(rec.get("status"), "·")
-                out.append((cut(f"{icon} {rec.get('goal', '')}", room - 10).ljust(max(0, room - 9)) + ago(rec.get("ended") or rec.get("started") or 0), "MUTED", False))
+                out.append((cut(f"{icon} {rec.get('goal', '')}", room - 10).ljust(max(0, room - 9)) + ago(job_time(name, rec)), "MUTED", False))
         if wide_extra:
             out.append(("", "TEXT", False))
             out.append(("Connectors (Tab to Links for more)", "ACCENT2", True))
@@ -1348,6 +1350,17 @@ def gh_state():
     if done.returncode == 0:
         return ("ok", "signed in with your gh login" + (f" ({account.group(1)})" if account else "") + " · lists and clones repos")
     return ("off", "not signed in (gh auth login in a Shell tab): /projects shows only local projects")
+
+
+def job_time(name, record):
+    """When a job ended (or started); older jobs only have the time in their folder's name."""
+    when = record.get("ended") or record.get("started")
+    if when:
+        return when
+    try:
+        return time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
+    except ValueError:
+        return time.time()
 
 
 def recent_jobs(n):
