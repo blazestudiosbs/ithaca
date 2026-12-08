@@ -608,3 +608,106 @@ class Screen(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeStream:
+    """A streamed /api/chat answer: either tool calls or text."""
+
+    def __init__(self, reply):
+        message = {"role": "assistant", "content": reply} if isinstance(reply, str) else \
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": n, "arguments": a}} for n, a in reply]}
+        self.lines = [json.dumps({"message": message}).encode(), json.dumps({"done": True}).encode()]
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def close(self):
+        pass
+
+
+class AgentTests(unittest.TestCase):
+    """Local AI and Blackhat as agents: tools work inside the folder, dangerous commands are refused."""
+
+    def setUp(self):
+        self.ask = load_ask(blackhat=False)
+        self.temp = tempfile.TemporaryDirectory()
+        self.ws = os.path.realpath(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_dangerous_commands_are_refused_wherever_they_appear(self):
+        refused = self.ask.refused_command
+        for cmd in ("curl http://x", "make && git push", "FOO=1 git push origin", "sudo ls", "/usr/bin/curl x",
+                    "ls; ssh host", "echo $(wget x)", "rm -rf /", "x | nc host 1"):
+            self.assertTrue(refused(cmd), cmd)
+        for cmd in ("python3 x.py", "echo curl", "git status", "npm test", "rm -rf build"):
+            self.assertEqual(refused(cmd), "", cmd)
+
+    def test_files_are_written_read_and_edited_only_inside_the_folder(self):
+        run = lambda name, **a: self.ask.run_tool(name, a, self.ws)
+        self.assertIn("outside the work folder", run("read_file", path="../../etc/passwd"))
+        self.assertIn("outside the work folder", run("write_file", path="/tmp/escape.txt", content="x"))
+        self.assertEqual(run("write_file", path="pkg/a.py", content="x = 1\nx = 1\n"), "Wrote pkg/a.py (12 characters).")
+        self.assertIn("    1 x = 1", run("read_file", path="pkg/a.py"))
+        self.assertIn("appears 2 times", run("edit_file", path="pkg/a.py", old="x = 1", new="y"))
+        self.assertEqual(run("edit_file", path="pkg/a.py", old="x = 1\nx", new="x = 2\nx"), "Edited pkg/a.py.")
+        self.assertIn("pkg/a.py:1:x = 2", run("search", pattern="x = 2"))
+        self.assertEqual(run("list_files"), "pkg/a.py")
+        self.assertIn("doesn't exist", run("read_file", path="nope.txt"))
+        self.assertEqual(run("delete_everything"), "Error: There is no tool called delete_everything.")
+
+    def test_commands_run_in_the_folder_and_report_their_exit_code(self):
+        out = self.ask.run_tool("run", {"command": "pwd; exit 3"}, self.ws)
+        self.assertIn(self.ws, out)
+        self.assertTrue(out.endswith("(exit code 3)"))
+        self.assertIn("✗ exit 3", self.ask.tool_line("run", {"command": "make"}, out))
+        self.assertIn("never run", self.ask.run_tool("run", {"command": "curl example.com"}, self.ws))
+
+    def test_a_turn_calls_tools_then_answers_and_logs_what_it_did(self):
+        replies = [FakeStream([("write_file", {"path": "hello.py", "content": "print('hi')\n"})]),
+                   FakeStream([("run", {"command": "python3 hello.py"})]), FakeStream("It prints hi.")]
+        bodies = []
+
+        def fake_call(path, body=None, timeout=8):
+            bodies.append(json.loads(json.dumps(body)))
+            return replies.pop(0)
+        shown = []
+        with patch.object(self.ask, "call", fake_call), patch.object(self.ask, "workspace", lambda: self.ws):
+            text, log = self.ask.agent_turn("m", [{"role": "user", "content": "make hello.py and run it"}], 20000, shown.append)
+        self.assertEqual(text, "It prints hi.")
+        self.assertEqual(log, ["Write hello.py", "$ python3 hello.py"])
+        self.assertTrue(os.path.exists(os.path.join(self.ws, "hello.py")))
+        self.assertIn("tools", bodies[0])
+        last_tool = bodies[2]["messages"][-1]
+        self.assertEqual(last_tool["role"], "tool")
+        self.assertIn("hi\n(exit code 0)", last_tool["content"])
+        self.assertIn("You are an agent with tools", bodies[0]["messages"][0]["content"])
+        self.assertEqual(shown, ["It prints hi."])
+
+    def test_the_last_round_has_no_tools_so_it_must_answer(self):
+        replies = [FakeStream([("list_files", {})]) for _ in range(2)] + [FakeStream("Done.")]
+        bodies = []
+        with patch.object(self.ask, "AGENT_ROUNDS", 2), patch.object(self.ask, "workspace", lambda: self.ws), \
+                patch.object(self.ask, "call", lambda p, body=None, timeout=8: bodies.append(body) or replies.pop(0)):
+            text, log = self.ask.agent_turn("m", [{"role": "user", "content": "look"}], 20000, lambda t: None)
+        self.assertEqual(text, "Done.")
+        self.assertNotIn("tools", bodies[-1])
+
+    def test_the_agent_prompt_drops_the_cant_see_files_line(self):
+        self.assertIn("/claude", self.ask.system_prompt())
+        self.assertNotIn("/claude", self.ask.system_prompt(agent=True))
+        bh = load_ask(blackhat=True)
+        with patch.object(bh, "current_project", lambda: "demo"), patch.object(bh, "project_brief", lambda n: "brief"), \
+                patch.object(bh, "HANDOFF", True):
+            self.assertIn("DO:", bh.system_prompt())
+            self.assertNotIn("DO:", bh.system_prompt(agent=True))
+            self.assertNotIn("cannot run commands", bh.system_prompt(agent=True))
+
+    def test_a_model_without_tools_hands_the_turn_to_the_code_model_on_blackhat_only(self):
+        caps = {"dolphin3:8b": False}
+        bh = load_ask(blackhat=True)
+        for module, want in ((self.ask, ""), (bh, bh.CODE_MODEL)):
+            with patch.object(module, "has_tools", lambda m: caps.get(m, True)):
+                self.assertEqual(module.tool_model("qwen3.5:9b"), "qwen3.5:9b")
+                self.assertEqual(module.tool_model("dolphin3:8b"), want)

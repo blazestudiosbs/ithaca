@@ -790,8 +790,98 @@ class App:
                 self.thinks[model] = False
         return self.thinks[model]
 
+    def agent_reply(self, model, runner, text):
+        """A reply with tools: the model reads, edits and runs things in the project itself; each tool call shows
+        in the chat (one line) and in Live (with its output), and the conversation keeps what was really done."""
+        b = self.b
+        self.messages.append({"role": "user", "content": text})
+        think = self.thinking_model(runner)
+        self.swap.begin(runner)
+        b.busy(A.waiting_label(runner))
+        started = time.time()
+        thought = {"kind": "think", "text": "", "live": True}
+        state = {"answer": None, "call": ("", {}), "done": []}   # "done" survives a Stop, so the chat keeps it
+        with b.lock:
+            b.live_flush()
+            b.live_title = "Agent"
+            b.live.append(("head", ""))
+            b.live.append(("head", "▓▒░ " + cut(text, 200) + (f"  [{runner}]" if runner != model else "")))
+            b.touch()
+
+        def on_think(piece):
+            with b.lock:
+                if not thought["text"]:
+                    b.chat.append(thought)
+                    b.busy("Thinking")
+                thought["text"] += piece
+                b.live_think_feed(piece)
+
+        def on_text(piece):
+            with b.lock:
+                if state["answer"] is None:
+                    state["answer"] = {"kind": "reply", "text": "", "live": True}
+                    b.chat.append(state["answer"])
+                    b.busy(f"Writing ({runner})")
+                state["answer"]["text"] += piece
+                b.touch()
+
+        def on_tool(name, args):
+            line = A.tool_line(name, args).removeprefix("$ ")
+            marker = "$ " if name == "run" else "← " if name in ("write_file", "edit_file") else "→ "
+            kind, _ = classify(marker + line)
+            with b.lock:
+                b.live_flush()
+                b.live.append((kind, marker + line))
+                if state["answer"] is not None:
+                    state["answer"]["live"] = False
+                    state["answer"] = None   # text after the tool call starts a new reply block
+                b.busy(cut(line, 70))
+                state["call"] = (name, args)
+
+        def on_result(name, result):
+            name, args = state["call"]
+            done = A.tool_line(name, args, result)
+            state["done"].append(done)
+            with b.lock:
+                for out in result.strip().splitlines()[-12:] if name in ("run", "search") or result.startswith("Error:") else []:
+                    b.live.append(("fail" if out.startswith("Error:") else "text", "  " + out[:300]))
+                b.chat.append({"kind": "note", "text": "  ⎿ " + done, "colour": "AMBER" if "✗" in done else "MUTED"})
+                b.busy(f"Working ({runner})")
+                b.touch()
+
+        reply, log = "", []
+        try:
+            reply, log = A.agent_turn(runner, self.messages, self.budget, on_text, on_think=on_think, on_tool=on_tool,
+                                      on_result=on_result, think=think, keep_alive=A.BLACKHAT_IDLE + 300)
+        except KeyboardInterrupt:
+            b.note("(stopped)", "DIM")
+        except Exception as exc:  # noqa: BLE001
+            b.note(f"The model didn't answer ({type(exc).__name__}). Try again.", "AMBER")
+        finally:
+            self.swap.end()
+            thought["live"] = False
+            if state["answer"] is not None:
+                state["answer"]["live"] = False
+        log = log or state["done"]
+        kept = A.with_tool_log(reply.strip(), log)
+        if kept:
+            self.messages.append({"role": "assistant", "content": kept})
+            parts = [f"{time.time() - started:.0f}s", f"{len(log)} tool call{'s' if len(log) != 1 else ''}"]
+            if thought["text"]:
+                parts.append(f"thought {len(thought['text'].split())} words (Ctrl-T)")
+            with b.lock:
+                b.chat.append({"kind": "stats", "text": "⎿ " + " · ".join(parts)})
+                b.live.append(("head", f"── Done · {' · '.join(parts[:2])}"))
+        else:
+            self.messages.pop()
+        A.save(self.messages)
+        b.touch()
+
     def reply(self, model, text):
         b = self.b
+        runner = A.tool_model(model) if A.AGENT else ""
+        if runner:
+            return self.agent_reply(model, runner, text)
         self.messages.append({"role": "user", "content": text})
         think = self.thinking_model(model)
         body = {"model": model, "stream": True, "think": think, "keep_alive": A.BLACKHAT_IDLE + 300,
@@ -1463,6 +1553,8 @@ def nearest(hexv, colours):
 
 
 HELP = f"""Type a message and press Enter. While something runs you can keep typing: it waits its turn.
+Blackhat is an agent: it reads, edits and creates files and runs commands right in the current project (or a
+scratch folder with no project) and answers from what really happened. Live shows each tool call and its output.
   /big <job>        split a big job into sub-agents (Tasks and Live show them working)
   /projects         your projects, and your GitHub repos that aren't cloned here yet
   /project [name]   pick a project (or owner/repo to clone one): the chat sees it, and /big can change its code

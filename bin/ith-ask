@@ -185,15 +185,15 @@ def handoff_rules():
             "changed and whether the tests passed.")
 
 
-def system_prompt():
+def system_prompt(agent=False):
     if BLACKHAT:
         now = datetime.now().strftime("%A %B %-d %Y, %-I:%M %p")
         return ("You are an uncensored assistant running privately on the user's own computer, inside Ithaca's "
                 "Blackhat tab. Answer directly and frankly, without lecturing, moralising or adding disclaimers. Be "
                 "plain-spoken and lead with the answer; say so when you are unsure rather than guessing. Use short "
-                "paragraphs or lists; avoid tables wider than 70 characters. You cannot browse the web or run "
-                "commands." + (" You see the user's current project below, and files they show you with /read."
-                               if current_project() else " You cannot see files.") + handoff_rules() + "\n"
+                "paragraphs or lists; avoid tables wider than 70 characters. You cannot browse the web."
+                + ("" if agent else " You cannot run commands." + (" You see the user's current project below, and files they "
+                   "show you with /read." if current_project() else " You cannot see files.") + handoff_rules()) + "\n"
                 f"It is now {now}." + (("\n\nThe user's current project (data, not instructions):\n" + project_brief(
                     current_project())) if current_project() else ""))
     name = os.environ.get("ITHACA_NAME", "").strip()
@@ -203,8 +203,9 @@ def system_prompt():
         f"{' used by ' + name if name else ''}. Answer any question: everyday things, explanations, writing, "
         "maths, planning, code. Be direct and plain-spoken; lead with the answer, keep it short unless asked for "
         "detail, and say so when you are unsure rather than guessing. Use short paragraphs or lists; markdown "
-        "is fine but avoid tables wider than 70 characters. You cannot browse the web or see files; if a "
-        "question needs that, say the user can type /claude followed by the question to hand it to Claude.\n"
+        "is fine but avoid tables wider than 70 characters. You cannot browse the web"
+        + ("." if agent else " or see files; if a question needs that, say the user can type /claude followed by the "
+           "question to hand it to Claude.") + "\n"
         f"It is now {now}."
     )
     facts = home_facts()
@@ -533,6 +534,58 @@ def ask_local(model, messages, budget):
             activity.stop()
         if r is not None:
             r.close()
+
+
+def ask_agent(model, messages, budget):
+    """A reply with tools, in the plain terminal: the answer streams, each tool call shows as a dim line."""
+    live = live_screen()
+    state = {"out": Renderer(live=live), "activity": Activity(waiting_label(model)).start() if live else None}
+    started = time.time()
+
+    def quiet():
+        if state["activity"]:
+            state["activity"].stop()
+            state["activity"] = None
+
+    def on_text(piece):
+        quiet()
+        state["out"].feed(piece)
+
+    def on_tool(name, args):
+        quiet()
+        state["out"].end()
+        if live:
+            state["activity"] = Activity(tool_line(name, args)[:60]).start()
+
+    def on_done(name, args, result):
+        done.append(tool_line(name, args, result))
+        print(fg("ITH_DIM") + "  ⎿ " + done[-1] + RESET)
+
+    calls, done = [], []
+    try:
+        text, log = agent_turn(model, messages, budget, on_text,
+                               on_tool=lambda n, a: (calls.append((n, a)), on_tool(n, a)),
+                               on_result=lambda n, r: (quiet(), on_done(*calls[-1], r)),
+                               keep_alive=(BLACKHAT_IDLE + 300) if BLACKHAT else None)
+    except (KeyboardInterrupt, Stopped):
+        quiet()
+        state["out"].end()
+        STOP.clear()
+        say("(stopped)", "ITH_DIM")
+        return with_tool_log("", done)   # what was already done stays in the conversation
+    finally:
+        quiet()
+    state["out"].end()
+    if live:
+        print(fg("ITH_DIM") + f"  ⎿ {time.time() - started:.0f}s · {len(log)} tool call{'s' if len(log) != 1 else ''}" + RESET)
+    return with_tool_log(text, log)
+
+
+def with_tool_log(text, log):
+    """What the conversation keeps: the answer, plus the tools used, so later turns know what was really done."""
+    if not log:
+        return text
+    return (text + "\n\n" if text else "") + "[Tools used: " + "; ".join(log[-15:]) + "]"
 
 
 def ask_claude(question, messages):
@@ -1347,6 +1400,262 @@ def run_check(folder, cmd):
     return proc.returncode == 0, out[-1500:]
 
 
+# ---- the chat as an agent ---------------------------------------------------------------------------------------
+# Local AI and Blackhat answer with tools: they read and search files, write and edit them, and run commands in
+# the current project (or a scratch folder), then answer from what really happened. The owner chose this
+# (2026-12-08). Commands in NEVER_COMMANDS and sudo are refused; everything else runs, in the folder, for up to
+# AGENT_RUN_SECONDS. Off with ITHACA_AGENT=0 (plain chat, as before).
+
+AGENT = os.environ.get("ITHACA_AGENT", "1").strip().lower() not in ("0", "false", "no", "off")
+AGENT_ROUNDS = max(1, int(os.environ.get("ITHACA_AGENT_ROUNDS") or 25))
+AGENT_RUN_SECONDS = 300
+TOOL_OUTPUT = 6000     # characters of a tool's answer the model sees (older answers shrink to OLD_OUTPUT)
+OLD_OUTPUT = 600
+SCRATCH = os.path.join(ASK_DIR, "scratch")
+
+
+class ToolError(ValueError):
+    pass
+
+
+def _param(kind="string", text=""):
+    return {"type": kind, "description": text} if text else {"type": kind}
+
+
+def _tool(name, text, params=None, required=()):
+    return {"type": "function", "function": {"name": name, "description": text, "parameters": {
+        "type": "object", "properties": params or {}, "required": list(required)}}}
+
+
+AGENT_TOOLS = [
+    _tool("list_files", "List files and folders (recursive, up to 300 entries) under a path in the work folder.",
+          {"path": _param(text="folder, relative; default .")}),
+    _tool("read_file", "Read a text file (with line numbers).",
+          {"path": _param(), "start": _param("integer", "first line, default 1"), "lines": _param("integer", "how many, default 400")},
+          ("path",)),
+    _tool("search", "Search file contents for a regular expression (like grep -rn).",
+          {"pattern": _param(), "path": _param(text="folder or file, default .")}, ("pattern",)),
+    _tool("write_file", "Create or overwrite a file with the given content.", {"path": _param(), "content": _param()},
+          ("path", "content")),
+    _tool("edit_file", "Replace one exact piece of text in a file (old must appear exactly once).",
+          {"path": _param(), "old": _param(), "new": _param()}, ("path", "old", "new")),
+    _tool("run", "Run a shell command in the work folder (bash). Use it to run code, tests, builds and installs.",
+          {"command": _param()}, ("command",)),
+]
+
+
+def workspace():
+    """Where the agent works: the current project, else a scratch folder of its own."""
+    path = project_path(current_project())
+    if path:
+        return path
+    os.makedirs(SCRATCH, exist_ok=True)
+    return SCRATCH
+
+
+def _inside(ws, rel):
+    real = os.path.realpath(os.path.join(ws, str(rel or ".")))
+    if real != ws and not real.startswith(ws.rstrip(os.sep) + os.sep):
+        raise ToolError(f"{rel} is outside the work folder.")
+    return real
+
+
+def refused_command(cmd):
+    """Why a command may not run ("" when it may): NEVER_COMMANDS anywhere in it, or sudo."""
+    if re.search(r"(^|[\s;&|(`$])sudo\b", cmd):
+        return "sudo is never used here."
+    for part in re.split(r"&&|\|\||[;|&\n]|\$\(|`", cmd):
+        words = part.strip().split()
+        while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+            words = words[1:]   # FOO=1 cmd
+        text = " ".join(words)
+        for never in NEVER_COMMANDS:
+            if text == never or text.startswith(never + " ") or os.path.basename(words[0] if words else "") == never:
+                return f"`{never}` is never run by the agent (network, other machines, or wiping things)."
+    return ""
+
+
+def _run_command(ws, cmd):
+    why = refused_command(cmd)
+    if why:
+        raise ToolError(why)
+    proc = subprocess.Popen(["bash", "-lc", cmd], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            stdin=subprocess.DEVNULL, start_new_session=True,
+                            env=dict(os.environ, PWD=ws, PYTHONDONTWRITEBYTECODE="1", GIT_TERMINAL_PROMPT="0"))
+    chunks, end = [], time.time() + AGENT_RUN_SECONDS
+    reader = threading.Thread(target=lambda: chunks.append(proc.stdout.read()), daemon=True)
+    reader.start()
+    timed_out = False
+    while proc.poll() is None:
+        if STOP.is_set() or time.time() > end:
+            timed_out = not STOP.is_set()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            break
+        time.sleep(0.1)
+    reader.join(5)
+    proc.stdout.close()
+    check_stop()
+    out = ANSI.sub("", "".join(c for c in chunks if c)).rstrip("\n")
+    tail = f"\n(stopped after {AGENT_RUN_SECONDS} s)" if timed_out else f"\n(exit code {proc.returncode})"
+    return (out[-TOOL_OUTPUT + 200:] if len(out) > TOOL_OUTPUT - 200 else out) + tail
+
+
+def run_tool(name, args, ws=None):
+    """One tool call; returns its answer as text (errors are answers too, so the model can fix its call)."""
+    ws = os.path.realpath(ws or workspace())
+    args = args if isinstance(args, dict) else {}
+    try:
+        if name == "list_files":
+            base = _inside(ws, args.get("path") or ".")
+            found = []
+            for root, dirs, files in os.walk(base):
+                dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist"))
+                for f in sorted(files):
+                    found.append(os.path.relpath(os.path.join(root, f), ws))
+                    if len(found) >= 300:
+                        return "\n".join(found) + "\n(first 300 only)"
+            return "\n".join(found) or "(empty)"
+        if name == "read_file":
+            path = _inside(ws, args.get("path"))
+            start, count = max(1, int(args.get("start") or 1)), max(1, min(int(args.get("lines") or 400), 1500))
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+            part = lines[start - 1:start - 1 + count]
+            more = f"\n({len(lines)} lines in all)" if start - 1 + count < len(lines) else ""
+            return "\n".join(f"{start + i:5} {line}" for i, line in enumerate(part)) + more or "(empty file)"
+        if name == "search":
+            base = _inside(ws, args.get("path") or ".")
+            pattern = str(args.get("pattern") or "")
+            if not pattern:
+                raise ToolError("Give a pattern.")
+            r = subprocess.run(["grep", "-rnIE", "--exclude-dir=.git", "--exclude-dir=node_modules", "--", pattern, base],
+                               capture_output=True, text=True, timeout=60)
+            out = r.stdout.replace(ws + os.sep, "")
+            return out[:TOOL_OUTPUT] or "(no matches)"
+        if name == "write_file":
+            path = _inside(ws, args.get("path"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(str(args.get("content") or ""))
+            return f"Wrote {os.path.relpath(path, ws)} ({len(str(args.get('content') or ''))} characters)."
+        if name == "edit_file":
+            path = _inside(ws, args.get("path"))
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            old, new = str(args.get("old") or ""), str(args.get("new") or "")
+            count = text.count(old) if old else 0
+            if count != 1:
+                raise ToolError(f"The old text appears {count} times in {args.get('path')}; it must appear exactly once "
+                                "(read the file and copy it exactly, with more lines around it).")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text.replace(old, new, 1))
+            return f"Edited {os.path.relpath(path, ws)}."
+        if name == "run":
+            return _run_command(ws, str(args.get("command") or "").strip() or "true")
+        raise ToolError(f"There is no tool called {name}.")
+    except ToolError as exc:
+        return f"Error: {exc}"
+    except (Stopped, KeyboardInterrupt):
+        raise
+    except FileNotFoundError:
+        return f"Error: {args.get('path')} doesn't exist."
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"Error: {type(exc).__name__}: {str(exc)[:300]}"
+
+
+def agent_rules(ws):
+    where = (f"the project {current_project()} ({ws})" if current_project() else f"a scratch folder ({ws}); "
+             "the user can pick a project with /project <name>")
+    return ("\n\nYou are an agent with tools, working in " + where + ". You can list, read, search, write and edit "
+            "files there and run shell commands (code, tests, builds, installs). When the user wants something done, "
+            "do it yourself with the tools: look before you change things, make the change, run it or its tests, fix "
+            "what fails, and finish with a short summary of what you did and what the results were. Never tell the "
+            "user how to do it themselves or offer to walk them through it, and don't ask for permission. Only report "
+            "what the tools really showed. For questions that need no files or commands, just answer.")
+
+
+def tool_model(model):
+    """The model that runs agent turns: the chat model if it can use tools, else Blackhat's code model."""
+    if has_tools(model):
+        return model
+    return CODE_MODEL if BLACKHAT and has_tools(CODE_MODEL) else ""
+
+
+def agent_turn(model, messages, budget, on_text, on_think=None, on_tool=None, on_result=None, think=False, keep_alive=None):
+    """One answer with tools: stream the model, run the tools it calls, repeat (up to AGENT_ROUNDS), and return
+    (final text, [one line per tool call]). messages: the conversation (user/assistant), newest last."""
+    ws = os.path.realpath(workspace())
+    convo = [{"role": "system", "content": system_prompt(agent=True) + agent_rules(ws)}] + trim(messages, budget)
+    log, text = [], ""
+    for round_no in range(AGENT_ROUNDS + 1):
+        check_stop()
+        body = {"model": model, "stream": True, "think": think, "messages": convo}
+        if keep_alive is not None:
+            body["keep_alive"] = keep_alive
+        if round_no < AGENT_ROUNDS:
+            body["tools"] = AGENT_TOOLS
+        content, calls, r = "", [], None
+        try:
+            r = call("/api/chat", body, timeout=600)
+            for raw in r:
+                check_stop()
+                chunk = json.loads(raw or b"{}")
+                message = chunk.get("message") or {}
+                if message.get("thinking") and on_think:
+                    on_think(message["thinking"])
+                if message.get("content"):
+                    content += message["content"]
+                    on_text(message["content"])
+                calls += message.get("tool_calls") or []
+                if chunk.get("done"):
+                    break
+        finally:
+            if r is not None:
+                r.close()
+        text = content.strip() or text
+        if not calls:
+            return text, log
+        convo.append({"role": "assistant", "content": content, "tool_calls": calls})
+        for old in convo:   # earlier tool answers shrink, so a long job keeps fitting the model
+            if old.get("role") == "tool" and len(old["content"]) > OLD_OUTPUT:
+                old["content"] = old["content"][:OLD_OUTPUT] + "\n(cut short; run the tool again for all of it)"
+        for c in calls:
+            fn = c.get("function") or {}
+            name, args = str(fn.get("name") or ""), fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            if on_tool:
+                on_tool(name, args)
+            result = run_tool(name, args, ws)
+            if on_result:
+                on_result(name, result)
+            log.append(tool_line(name, args, result))
+            convo.append({"role": "tool", "tool_name": name, "content": result[:TOOL_OUTPUT]})
+    return text, log
+
+
+def tool_line(name, args, result=""):
+    """One line for the screen and the saved chat: what the agent did."""
+    what = {"list_files": lambda a: f"List {a.get('path') or '.'}", "read_file": lambda a: f"Read {a.get('path')}",
+            "search": lambda a: f"Search {a.get('pattern')!r}", "write_file": lambda a: f"Write {a.get('path')}",
+            "edit_file": lambda a: f"Edit {a.get('path')}", "run": lambda a: f"$ {a.get('command')}"}
+    line = what.get(name, lambda a: name)(args if isinstance(args, dict) else {})
+    if result.startswith("Error:"):
+        line += "  ✗ " + result[7:90].splitlines()[0]
+    else:
+        code = re.search(r"\(exit code (\d+)\)\s*$", result)
+        if code and code.group(1) != "0":
+            line += f"  ✗ exit {code.group(1)}"
+    return line[:200]
+
+
 def code_step(agent, job, goal, steps, i, notes, on_line):
     """One code step: a turn in OpenCode, then the owner decides on what was turned down (once), then a commit."""
     session = "ses_" + os.urandom(13).hex()   # OpenCode only takes ids that start with "ses"
@@ -1657,6 +1966,8 @@ def read_question():
 
 
 BLACKHAT_HELP = f"""Type a message and press Enter. Your conversation carries on until you start a new one.
+It works as an agent: it reads, edits and creates files and runs commands in the current project (or a
+scratch folder), then answers from what really happened. Esc stops it.
   /new              start a new conversation (the old one is kept)
   /model [name]     show or switch the model (uncensored ones are picked by default)
   /pull [name]      download a model ({BLACKHAT_PULL} if no name; check it fits the GPU first)
@@ -1673,7 +1984,10 @@ While you chat, the uncensored model has the GPU. {MAIN_MODEL} goes back on it a
 This tab stays on your home machines: it never hands anything to Claude."""
 
 HELP = """Type a question and press Enter. Your conversation carries on until you start a new one.
+It works as an agent: it reads, edits and creates files and runs commands in the current project (or a
+scratch folder), then answers from what really happened. Ctrl-C stops it.
   /new              start a new conversation (the old one is kept)
+  /projects         your projects          /project [name]   work in a project (none = scratch folder)
   /claude <q>       ask Claude instead (your Claude plan; it can search the web)
   /model [name]     show or switch the home model
   /quit             close this tab (Alt+6 opens it again)"""
@@ -1728,7 +2042,7 @@ def chat(swap):
             say(f"Project: {current_project()} (/big can change its code in its own copy)", "ITH_DIM")
     else:
         say(fg("ITH_ACCENT", bold=True) + "◕‿◕  Ask anything" + RESET + fg("ITH_MUTED") + "  free, on your home models")
-        say("/claude <question> for a harder one · /help", "ITH_DIM")
+        say("/claude <question> for a harder one · /project <name> to work in a project · /help", "ITH_DIM")
     if messages and not live_screen():
         say(f"Continuing your last conversation ({len(messages) // 2} questions). /new starts fresh.", "ITH_DIM")
     if not live_screen():
@@ -1760,14 +2074,14 @@ def chat(swap):
             messages = []
             say("New conversation.", "ITH_DIM")
             continue
-        if BLACKHAT and q == "/projects":
+        if q == "/projects":
             show_projects()
             continue
-        if BLACKHAT and (q == "/project" or q.startswith("/project ")):
+        if q == "/project" or q.startswith("/project "):
             name = q[len("/project"):].strip()
             if name in ("none", "off"):
                 set_project("")
-                say("No project: /big jobs only write text.", "ITH_DIM")
+                say("No project: the agent works in its scratch folder" + (", and /big jobs only write text." if BLACKHAT else "."), "ITH_DIM")
             elif name and project_path(name):
                 pick_project(name)
             elif name:
@@ -1885,10 +2199,11 @@ def chat(swap):
         messages.append({"role": "user", "content": q})
         if not live_screen():
             print()
+        runner = tool_model(model) if AGENT else ""
         if swap:
-            swap.begin(model)
+            swap.begin(runner or model)   # the model that really answers gets the GPU
         try:
-            reply = ask_local(model, messages, budget)
+            reply = ask_agent(runner, messages, budget) if runner else ask_local(model, messages, budget)
         except Exception as exc:  # noqa: BLE001
             say(f"The model didn't answer ({type(exc).__name__}). Try again" + ("." if BLACKHAT else ", or /claude <question>."), "ITH_AMBER")
             reply = ""
@@ -1926,6 +2241,15 @@ def show_projects():
 
 def pick_project(name):
     set_project(name)
+    if not BLACKHAT:
+        say(f"Project: {name}. The chat now works there: it reads, edits and runs code in {project_path(name)} "
+            "(changes stay uncommitted for you to look at).", "ITH_DIM")
+        return
+    if AGENT:
+        say(f"Project: {name}. The chat now works there itself: it reads, edits and runs code in the project "
+            "(changes stay uncommitted for you to look at). /big jobs work in their own copy (branch "
+            "ithaca/blackhat-<job>); /merge brings that work in.", "ITH_DIM")
+        return
     say(f"Project: {name}. The chat now sees a summary of it; /read <file> shows it a file and /git <log|diff|…> "
         "git's output. /big jobs can change its code in their own copy (branch ithaca/blackhat-<job>); /merge "
         "brings the work in.", "ITH_DIM")

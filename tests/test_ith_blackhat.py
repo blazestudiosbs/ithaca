@@ -204,6 +204,69 @@ class HandOffTests(unittest.TestCase):
         self.assertIn("tests passed", app.messages[-1]["content"])    # the chat sees what really happened
 
 
+class AgentReplyTests(unittest.TestCase):
+    """A model that can use tools does the work itself: each tool call shows in the chat and Live, and the
+    conversation keeps what was really done."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bh = load_blackhat(self.tmp.name)
+        self.A = self.bh.A
+
+    def tearDown(self):
+        self.A.STOP.clear()
+        self.tmp.cleanup()
+
+    def app(self):
+        app = self.bh.App.__new__(self.bh.App)
+        app.b, app.swap, app.budget, app.messages = self.bh.Board(), unittest.mock.Mock(), 20000, []
+        app.thinking_model = lambda m: False
+        return app
+
+    def fake_turn(self, stop=False):
+        A = self.A
+
+        def turn(model, messages, budget, on_text, on_think=None, on_tool=None, on_result=None, **kw):
+            on_tool("run", {"command": "pytest"})
+            on_result("run", "1 failed\n(exit code 1)")
+            if stop:
+                raise A.Stopped()
+            on_tool("edit_file", {"path": "calc.py"})
+            on_result("edit_file", "Edited calc.py.")
+            on_text("Fixed add(); tests pass.")
+            return "Fixed add(); tests pass.", ["$ pytest  ✗ exit 1", "Edit calc.py"]
+        return turn
+
+    def test_a_tool_model_works_and_the_chat_keeps_what_it_did(self):
+        A, app, saved = self.A, self.app(), []
+        with patch.object(A, "tool_model", lambda m: m), patch.object(A, "agent_turn", self.fake_turn()), \
+                patch.object(A, "save", lambda m: saved.append(list(m))):
+            app.reply("qwen3.5:9b", "fix add")
+        notes = [c["text"] for c in app.b.chat if c.get("kind") == "note"]
+        self.assertEqual(notes, ["  ⎿ $ pytest  ✗ exit 1", "  ⎿ Edit calc.py"])
+        self.assertIn(("text", "  1 failed"), app.b.live)
+        self.assertEqual(app.messages[-1]["content"], "Fixed add(); tests pass.\n\n[Tools used: $ pytest  ✗ exit 1; Edit calc.py]")
+        app.swap.begin.assert_called_once_with("qwen3.5:9b")
+        app.swap.end.assert_called_once()
+
+    def test_a_stop_keeps_the_tools_already_used(self):
+        A, app = self.A, self.app()
+        with patch.object(A, "tool_model", lambda m: m), patch.object(A, "agent_turn", self.fake_turn(stop=True)), \
+                patch.object(A, "save", lambda m: None):
+            app.reply("qwen3.5:9b", "fix add")
+        self.assertEqual(app.messages[-1]["content"], "[Tools used: $ pytest  ✗ exit 1]")
+
+    def test_without_a_tool_model_it_chats_as_before(self):
+        A, app = self.A, self.app()
+        with patch.object(A, "tool_model", lambda m: ""), patch.object(app, "agent_reply") as agent, \
+                patch.object(A, "ask_local", lambda *a, **k: "hi", create=True), patch.object(A, "save", lambda m: None):
+            try:
+                app.reply("dolphin3:8b", "hello")
+            except Exception:  # noqa: BLE001 - the plain path needs more of the screen; only the routing matters
+                pass
+        agent.assert_not_called()
+
+
 class StopTests(unittest.TestCase):
     """Esc on the screen sets ith-ask's STOP: a reply and the project's check both end at their next chance."""
 
