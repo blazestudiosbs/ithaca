@@ -80,13 +80,32 @@ ith_worktree() { # project agent -> the folder the agent should work in (creates
   echo "$wt"
 }
 
-# Home models (Ollama): whether they answer, checked at most every 30 s in the background.
+# The home model the Claude tab's router uses: a llama-server (ITHACA_MODEL_URL, its key in /etc/ithaca/model_key)
+# when set, else Ollama (ITHACA_OLLAMA_URL).
+ith_home_model_url() { local u="${ITHACA_MODEL_URL:-${ITHACA_OLLAMA_URL:-}}"; echo "${u%/}"; }
+# Whether it answers (llama-server's /health with its key, or Ollama's model list). The key goes in from a file
+# (curl -H @file), never on a command line.
+ith_home_model_up() {
+  local url; url="$(ith_home_model_url)"
+  [ -n "$url" ] || return 1
+  if [ -n "${ITHACA_MODEL_URL:-}" ]; then
+    local key="${ITHACA_MODEL_KEY_FILE:-/etc/ithaca/model_key}" hdr; hdr="$(mktemp)"
+    [ -r "$key" ] && printf 'Authorization: Bearer %s\n' "$(cat "$key")" > "$hdr"
+    curl -sf -m 4 -o /dev/null -H @"$hdr" "$url/health"; local code=$?
+    rm -f "$hdr"; return $code
+  fi
+  curl -s -m 4 -o /dev/null "$url/api/tags"
+}
+# The router's port: the llama-server gets its own (8767), so it never shares a router with the laptop's tasks (8765).
+ith_router_port() { echo "${ITHACA_ROUTER_PORT:-$( [ -n "${ITHACA_MODEL_URL:-}" ] && echo 8767 || echo 8765)}"; }
+
+# Home models: whether they answer, checked at most every 30 s in the background.
 ith_models_state() {
-  [ -n "${ITHACA_OLLAMA_URL:-}" ] || { echo none; return; }
+  [ -n "$(ith_home_model_url)" ] || { echo none; return; }
   local f="$ITH_STATE/models"
   if [ ! -f "$f" ] || [ $(( $(date +%s) - $(stat -c %Y "$f") )) -gt 30 ]; then
     touch "$f"
-    ( if curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; then echo up; else echo down; fi > "$f.tmp" && mv "$f.tmp" "$f" ) >/dev/null 2>&1 &
+    ( if ith_home_model_up; then echo up; else echo down; fi > "$f.tmp" && mv "$f.tmp" "$f" ) >/dev/null 2>&1 &
   fi
   cat "$f" 2>/dev/null || echo down
 }

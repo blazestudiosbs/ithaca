@@ -191,7 +191,8 @@ def task_start(request: dict, project: str) -> int:
         url, port = str(machine.get("url") or ""), int(machine.get("port") or 0)
         if not URL.match(url) or not 1024 < port < 65536:
             return done(False, "That machine's address isn't valid.")
-        env += ["-e", f"ITHACA_OLLAMA_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}"]
+        # this machine's Ollama, not the llama-server the Claude tab may use
+        env += ["-e", f"ITHACA_OLLAMA_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}", "-e", "ITHACA_MODEL_URL="]
         for name in ("main_model", "small_model"):
             if MODEL_NAME.match(str(machine.get(name) or "")):
                 env += ["-e", f"ITHACA_{name.upper()}={machine[name]}"]

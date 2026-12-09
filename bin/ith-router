@@ -14,6 +14,9 @@ Every request it makes is decided here:
       - the home models aren't answering (the laptop is asleep)
       - you asked for it: start your message with "!claude"
     The home model can also call hand_to_claude itself when a job is beyond it.
+  * with ITHACA_MODEL_URL set (a llama.cpp llama-server, e.g. the Mac running Qwen4), that server is the home
+    model for both: its key is read from /etc/ithaca/model_key, its model name and context from the server itself.
+    Otherwise it is the Ollama server at ITHACA_OLLAMA_URL, as before.
   * local-only mode (`ith-local-only on`, a file in Ithaca's config folder, read on every request) never hands
     anything to Claude: hand_to_claude is taken out of the model's tools, "!claude" is answered with a note,
     a stuck job stays with the home model, and a conversation too long for it is asked to /compact.
@@ -40,10 +43,12 @@ import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-OLLAMA = os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")
-MAIN = os.environ.get("ITHACA_MAIN_MODEL", "qwen3.5:9b")
-SMALL = os.environ.get("ITHACA_SMALL_MODEL", "qwen2.5-coder:3b")
-CONTEXT = int(os.environ.get("ITHACA_LOCAL_CONTEXT", "24576"))       # the main model's num_ctx
+LLAMA = os.environ.get("ITHACA_MODEL_URL", "").rstrip("/")             # a llama-server (one model), if set
+OLLAMA = LLAMA or os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/")   # where home-model requests go
+KEY_FILE = os.environ.get("ITHACA_MODEL_KEY_FILE", "/etc/ithaca/model_key")
+MAIN = os.environ.get("ITHACA_MAIN_MODEL", "" if LLAMA else "qwen3.5:9b")    # "" = whatever the llama-server runs
+SMALL = os.environ.get("ITHACA_SMALL_MODEL", "" if LLAMA else "qwen2.5-coder:3b")
+CONTEXT = int(os.environ.get("ITHACA_LOCAL_CONTEXT", "0") or 0) or 24576   # the main model's num_ctx (llama-server: asked)
 MAX_OUTPUT = int(os.environ.get("ITHACA_LOCAL_MAX_OUTPUT", "4096"))
 STUCK_ERRORS = int(os.environ.get("ITHACA_STUCK_ERRORS", "3"))
 HANDOFF_TOOL = "mcp__handoff__hand_to_claude"
@@ -289,9 +294,64 @@ def local_only() -> bool:
     return os.path.exists(LOCAL_ONLY_FILE)
 
 
+def model_key() -> str:
+    try:
+        with open(KEY_FILE, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def upstream_headers() -> dict:
+    key = model_key() if LLAMA else "ollama"
+    headers = {"content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": key}
+    if LLAMA and key:
+        headers["authorization"] = f"Bearer {key}"
+    return headers
+
+
+def get_json(path: str, timeout: float = 5) -> dict | None:
+    try:
+        conn = connect(timeout)
+        conn.request("GET", path, headers=upstream_headers())
+        response = conn.getresponse()
+        data = json.loads(response.read() or b"{}") if response.status == 200 else None
+        conn.close()
+        return data
+    except (OSError, ValueError):
+        return None
+
+
+_server: dict = {}   # what the llama-server said about itself: model name and context, asked once
+
+
+def server_facts() -> None:
+    """A llama-server runs one model: learn its name and context (the env settings win when given)."""
+    global MAIN, SMALL, CONTEXT
+    if not LLAMA or _server.get("asked"):
+        return
+    models = get_json("/v1/models") or {}
+    name = next((m.get("id") for m in models.get("data") or [] if m.get("id")), "")
+    props = get_json("/props") or {}
+    n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
+    if not name:
+        return   # not answering yet: ask again next time
+    _server["asked"] = True
+    MAIN = MAIN or name
+    SMALL = SMALL or name
+    if isinstance(n_ctx, int) and n_ctx > 0 and not os.environ.get("ITHACA_LOCAL_CONTEXT"):
+        CONTEXT = n_ctx
+
+
 def ollama_up() -> bool:
+    """Whether the home model answers (Ollama's model list, or a llama-server's /health)."""
     if not OLLAMA:
         return False
+    if LLAMA:
+        up = get_json("/health") is not None
+        if up:
+            server_facts()
+        return up
     try:
         conn = connect(5)
         conn.request("GET", "/api/tags")
@@ -369,6 +429,10 @@ def stay_local(decision: dict) -> dict:
     return {"route": "main", "reason": reason + "; local-only mode is on, so the home model carries on"}
 
 
+def decision_small(requested: str) -> bool:
+    return "small" in requested or "haiku" in requested
+
+
 def with_rules(body: dict, rules: str) -> None:
     """The home model's working rules, after Claude Code's own system prompt (not for background requests)."""
     requested = str(body.get("model", ""))
@@ -439,7 +503,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path.split("?")[0] in ("/", "/health"):
-            return self._json(200, {"ok": True, "main": MAIN, "small": SMALL, "home_models": ollama_up()})
+            up = ollama_up()
+            return self._json(200, {"ok": True, "main": MAIN, "small": SMALL, "home_models": up,
+                                    "server": "llama.cpp" if LLAMA else "ollama", "context": CONTEXT})
         self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "not here"}})
 
     def do_HEAD(self) -> None:
@@ -487,11 +553,12 @@ class Handler(BaseHTTPRequestHandler):
         body["max_tokens"] = min(int(body.get("max_tokens") or MAX_OUTPUT), MAX_OUTPUT)
         body.pop("thinking", None)          # the home models answer directly
         body.pop("context_management", None)
+        if LLAMA and model == SMALL and decision_small(requested):
+            body["chat_template_kwargs"] = {"enable_thinking": False}   # titles and summaries: no thinking first
         raw = json.dumps(body).encode()
         try:
             conn = connect(900)
-            conn.request("POST", "/v1/messages", raw, {"content-type": "application/json", "x-api-key": "ollama",
-                                                       "anthropic-version": "2023-06-01"})
+            conn.request("POST", "/v1/messages", raw, upstream_headers())
             upstream = conn.getresponse()
         except OSError as exc:
             log(route="error", reason=f"home model unreachable: {exc}")
@@ -580,7 +647,9 @@ def main() -> int:
     LOG_PATH = args.log
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.daemon_threads = True
-    print(f"ith-router on 127.0.0.1:{args.port} (main {MAIN}, small {SMALL}, home models {OLLAMA or 'not set'})", flush=True)
+    ollama_up()   # a llama-server: learn its model and context now, if it answers
+    print(f"ith-router on 127.0.0.1:{args.port} (main {MAIN or '?'}, small {SMALL or '?'}, context {CONTEXT}, "
+          f"{'llama-server' if LLAMA else 'home models'} {OLLAMA or 'not set'})", flush=True)
     server.serve_forever()
     return 0
 

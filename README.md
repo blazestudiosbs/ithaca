@@ -126,6 +126,11 @@ Optional:
 - **Your own models**: set `ITHACA_OLLAMA_URL` to an Ollama server. The Claude tab then works local-first, and
   Local AI, `/local` and Ask use only those models (OpenCode's hosted models are switched off). `ITHACA_MAIN_MODEL` (default `qwen3.5:9b`), `ITHACA_SMALL_MODEL`
   (`qwen2.5-coder:3b`) and `ITHACA_LOCAL_CONTEXT` (`24576`, the main model's `num_ctx`) tune the router.
+- **A llama.cpp server for the Claude tab**: set `ITHACA_MODEL_URL` to a `llama-server` (for example a Mac running Qwen4)
+  and put its API key in `data/etc/model_key`. The Claude tab's router then sends its home-model requests there (its own
+  router port, 8767), learning the model's name and context from the server; background requests (titles, summaries)
+  skip the model's thinking. Local AI, Ask and Blackhat keep using Ollama, and Command Center's task windows keep the
+  machine Command Center picked.
   The home models also get working rules for coding (`config/opencode/QWEN.md`: read before editing, small diffs, stop
   after three identical failures, done means checked, no secrets or destructive commands). Local AI and Blackhat's code
   steps list it in OpenCode's `instructions`; the router adds it to what it sends the main home model, never to Claude.

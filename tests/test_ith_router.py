@@ -278,3 +278,91 @@ class ModelRules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LlamaServer(unittest.TestCase):
+    """With ITHACA_MODEL_URL, the router sends home-model requests to a llama-server, with its key."""
+
+    def setUp(self):
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.seen = []
+        seen = self.seen
+
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, status, data):
+                raw = json.dumps(data, separators=(",", ":")).encode()   # compact, as llama-server writes it
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def authorized(self):
+                return self.headers.get("authorization") == "Bearer sekrit"
+
+            def do_GET(self):
+                if not self.authorized():
+                    return self.reply(401, {"error": "no"})
+                answers = {"/health": {"status": "ok"}, "/v1/models": {"data": [{"id": "qwen4-test"}]},
+                           "/props": {"default_generation_settings": {"n_ctx": 32768}}}
+                self.reply(200, answers.get(self.path, {}))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+                seen.append({"auth": self.headers.get("authorization"), "body": body})
+                if not self.authorized():
+                    return self.reply(401, {"error": "no"})
+                self.reply(200, {"id": "m", "type": "message", "role": "assistant", "model": body["model"],
+                                 "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {}})
+
+        self.fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=self.fake.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        key = os.path.join(self.tmp.name, "model_key")
+        Path(key).write_text("sekrit\n")
+        env = {"ITHACA_MODEL_URL": f"http://127.0.0.1:{self.fake.server_port}", "ITHACA_MODEL_KEY_FILE": key,
+               "ITHACA_OLLAMA_URL": "http://127.0.0.1:9", "ITHACA_MODEL_RULES": "/nonexistent"}
+        with patch.dict(os.environ, env):
+            for name in ("ITHACA_MAIN_MODEL", "ITHACA_SMALL_MODEL", "ITHACA_LOCAL_CONTEXT"):
+                os.environ.pop(name, None)
+            self.r = load("ith-router")
+        self.r.LOCAL_ONLY_FILE = os.path.join(self.tmp.name, "local-only")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.r.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.fake.shutdown()
+        self.tmp.cleanup()
+
+    def send(self, model):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        conn.request("POST", "/v1/messages", json.dumps(body([ask("fix the bug")], model=model)),
+                     {"content-type": "application/json"})
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        return response.status, data
+
+    def test_requests_go_to_the_llama_server_with_its_key_and_its_model(self):
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual((self.r.MAIN, self.r.SMALL, self.r.CONTEXT), ("qwen4-test", "qwen4-test", 32768))
+        status, data = self.send("local-main")
+        self.assertEqual(status, 200, data)
+        self.assertIn(b'"model":"local-main"', data)   # Claude Code sees the name it asked for
+        main = self.seen[-1]
+        self.assertEqual((main["auth"], main["body"]["model"]), ("Bearer sekrit", "qwen4-test"))
+        self.assertNotIn("chat_template_kwargs", main["body"])            # real work keeps its thinking
+        self.send("local-small")
+        self.assertEqual(self.seen[-1]["body"]["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_a_wrong_key_means_the_home_model_is_down(self):
+        Path(self.r.KEY_FILE).write_text("wrong")
+        self.assertFalse(self.r.ollama_up())

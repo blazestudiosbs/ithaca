@@ -20,24 +20,24 @@ resume() {
 # to the real Claude (ith-handoff, your own login) only when they can't do it. Off with ITHACA_ROUTER=off,
 # and skipped when the home models aren't answering as the tab opens (then it's plain Claude, as before).
 local_first() {
-  [ "${ITHACA_ROUTER:-on}" != off ] && [ -n "${ITHACA_OLLAMA_URL:-}" ] && curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"
+  [ "${ITHACA_ROUTER:-on}" != off ] && ith_home_model_up
 }
 # The never-hand-over switch (ith-local-only): while it's on, nothing here starts the real Claude.
 local_only() { [ -e "$ITH_CONF/local-only" ]; }
 # Local-only and the home models are down (laptop asleep): wait for them instead of opening plain Claude.
 wait_for_home_models() {
-  if [ "${ITHACA_ROUTER:-on}" = off ] || [ -z "${ITHACA_OLLAMA_URL:-}" ]; then
-    printf '\n  Local-only mode is on, but this tab has no home models to use\n  (ITHACA_OLLAMA_URL is empty or ITHACA_ROUTER is off).\n  Turn it off with ith-local-only off (Alt+K: Local only) to use Claude here.\n\n  Press Enter to close.\n'
+  if [ "${ITHACA_ROUTER:-on}" = off ] || [ -z "$(ith_home_model_url)" ]; then
+    printf '\n  Local-only mode is on, but this tab has no home models to use\n  (ITHACA_MODEL_URL and ITHACA_OLLAMA_URL are empty, or ITHACA_ROUTER is off).\n  Turn it off with ith-local-only off (Alt+K: Local only) to use Claude here.\n\n  Press Enter to close.\n'
     read -r; return 1
   fi
   until local_first; do
     local_only || return 0
-    clear; printf '\n  Your home models aren'"'"'t answering at %s, and local-only mode is on,\n  so Claude isn'"'"'t started instead.\n\n  Trying again every 15 seconds. Ctrl+C closes this tab.\n' "$ITHACA_OLLAMA_URL"
+    clear; printf '\n  Your home models aren'"'"'t answering at %s, and local-only mode is on,\n  so Claude isn'"'"'t started instead.\n\n  Trying again every 15 seconds. Ctrl+C closes this tab.\n' "$(ith_home_model_url)"
     sleep 15
   done
 }
 routed_claude() {
-  local port="${ITHACA_ROUTER_PORT:-8765}" cfg="$HOME/.claude-local" log="$ITH_STATE/route.jsonl"
+  local port; port="$(ith_router_port)"; local cfg="$HOME/.claude-local" log="$ITH_STATE/route.jsonl"
   if ! curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/health"; then
     ( flock -n 9 || exit 0   # one router per port (task windows may use another machine's models on their own port)
       setsid nohup /opt/ithaca/bin/ith-router --port "$port" --log "$log" >"$ITH_STATE/router.out" 2>&1 < /dev/null &
@@ -86,7 +86,7 @@ case "$group" in
     # only reaches the breakdown's device, and anything that changes it waits for your Approve); anything else asks you.
     if local_only && ! local_first; then
       printf '\n  Local-only mode is on, so this task won'"'"'t run on Claude%s.\n  Turn it off with ith-local-only off, or close this task and start it again when the laptop is awake.\n' \
-        "$( [ -n "${ITHACA_OLLAMA_URL:-}" ] && [ "${ITHACA_ROUTER:-on}" != off ] && echo " while the home models are asleep")"
+        "$( [ -n "$(ith_home_model_url)" ] && [ "${ITHACA_ROUTER:-on}" != off ] && echo " while the home models are asleep")"
       read -r; exit 0
     fi
     if local_first; then
