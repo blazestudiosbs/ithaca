@@ -7,7 +7,7 @@ ith_load_theme
 cmd="${1:-}"; group="${2:-}"; width="${3:-120}"
 
 key()  { printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s,nobold] %s  ' "$2" "$ITH_BG" "$1" "$ITH_BAR" "$ITH_MUTED" "$3"; }
-always() { key "Alt K" "$ITH_CYAN" "menu"; key "Alt 1-6" "$ITH_CYAN" "tabs"; key "Alt P" "$ITH_CYAN" "project"; key "Alt ←→" "$ITH_CYAN" "switch"; }
+always() { key "Alt K" "$ITH_CYAN" "menu"; key "Alt 1-7" "$ITH_CYAN" "tabs"; key "Alt P" "$ITH_CYAN" "project"; key "Alt ←→" "$ITH_CYAN" "switch"; }
 
 printf '#[bg=%s]' "$ITH_BAR"
 if [ "${width:-120}" -lt 80 ] 2>/dev/null; then

@@ -3,7 +3,7 @@
 #   ith-bar tabs  <client width> <current window id> <current pane path>
 #   ith-bar chips <client width> <current window id>
 #   ith-bar buttons <client width> <current window id> <pane in copy mode 0|1>
-# Line 1: the robot, the five tabs (clickable) and, on the right, project, branch, agent state and time.
+# Line 1: the robot, the seven tabs (clickable) and, on the right, project, branch, agent state and time.
 # Line 2: one chip per project running in the current tab, plus "+ project".
 # Line 3 (only while a phone is connected): buttons to tap instead of Alt keys.
 # Under 80 columns (a phone) both lines shrink to icons and numbers.
