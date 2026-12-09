@@ -136,7 +136,7 @@ Optional:
   and put its API key in `data/etc/model_key`. The Claude tab's router then sends its home-model requests there (its own
   router port, 8767), learning the model's name and context from the server; background requests (titles, summaries)
   skip the model's thinking. Local AI, Ask and Blackhat keep using Ollama, and Command Center's task windows keep the
-  machine Command Center picked.
+  machine Command Center picked: an Ollama machine (kind `ollama`), the llama-server (kind `llamacpp`, same key) or Claude.
   The home models also get working rules for coding (`config/opencode/QWEN.md`: read before editing, small diffs, stop
   after three identical failures, done means checked, no secrets or destructive commands). Local AI and Blackhat's code
   steps list it in OpenCode's `instructions`; the router adds it to what it sends the main home model, never to Claude.

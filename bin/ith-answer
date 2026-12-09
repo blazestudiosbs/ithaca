@@ -198,7 +198,13 @@ def task_start(request: dict, project: str) -> int:
                 env += ["-e", f"ITHACA_{name.upper()}={machine[name]}"]
         if str(machine.get("context") or "").isdigit():
             env += ["-e", f"ITHACA_LOCAL_CONTEXT={machine['context']}"]
-    win = subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
+    elif machine.get("kind") == "llamacpp":
+        # the Mac's llama-server; its key is already in /etc/ithaca/model_key
+        url, port = str(machine.get("url") or ""), int(machine.get("port") or 0)
+        if not URL.match(url) or not 1024 < port < 65536:
+            return done(False, "That machine's address isn't valid.")
+        env += ["-e", f"ITHACA_MODEL_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}"]
+    win =subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
                           "-c", folder, *env, "/opt/ithaca/bin/ith-run task"], capture_output=True, text=True, timeout=10).stdout.strip()
     if not win:
         return done(False, "Ithaca couldn't open a window for it.")
