@@ -204,7 +204,10 @@ def task_start(request: dict, project: str) -> int:
         if not URL.match(url) or not 1024 < port < 65536:
             return done(False, "That machine's address isn't valid.")
         env += ["-e", f"ITHACA_MODEL_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}"]
-    win =subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
+    if subprocess.run(["tmux", "has-session", "-t", f"={SESSION}"], capture_output=True, timeout=5).returncode != 0:
+        # Ithaca restarted and nobody has connected yet: start the session the way connecting would
+        subprocess.run(["/opt/ithaca/bin/ith-start"], capture_output=True, timeout=60)
+    win = subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
                           "-c", folder, *env, "/opt/ithaca/bin/ith-run task"], capture_output=True, text=True, timeout=10).stdout.strip()
     if not win:
         return done(False, "Ithaca couldn't open a window for it.")
