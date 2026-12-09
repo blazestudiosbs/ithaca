@@ -31,6 +31,25 @@ Watch the server (btop)	tmux new-window btop
 Leave (everything keeps running)	tmux detach-client
 LIST
 )
+if ith_coding_only; then   # one tab: only what belongs to Coding (and the shell, when ITHACA_SHELL=on)
+  actions=$(cat <<'LIST'
+Open a project in Coding	ith-pick claude
+Next project	ith-go cycle 1
+Previous project	ith-go cycle -1
+Bring this agent's work into the project	ith-merge in
+Update this agent from the project	ith-merge update
+Stop the agent in front	ith-go stop
+Rebuild Ithaca so its own changes go live (restarts every window)	tmux new-window -n rebuild "ith-host deploy-ithaca; read -rsn1 -p 'Press any key'"
+Hide or show the shortcut bar	ith-go keys
+Change the colour theme	ith-theme pick
+Follow my dashboard's colour theme	ith-theme follow
+Slack pings on or off	ith-help pings
+How do I paste?	ith-help paste
+Leave (everything keeps running)	tmux detach-client
+LIST
+)
+  [ "${ITHACA_SHELL:-off}" = on ] && actions+=$'\nEmergency shell (ITHACA_SHELL=on)\tith-go tab shell'
+fi
 choice="$(printf '%s\n' "$actions" | fzf --delimiter='\t' --with-nth=1 --reverse --prompt='do › ' --border=none \
   --header='Type what you want to do · Enter runs it · Esc closes' \
   --color="bg:$ITH_BG,bg+:$ITH_SEL,fg:$ITH_TEXT,fg+:$ITH_ACCENT2,hl:$ITH_CYAN,hl+:$ITH_CYAN,header:$ITH_DIM,prompt:$ITH_ACCENT2,pointer:$ITH_ACCENT,info:$ITH_DIM")" || exit 0

@@ -126,6 +126,12 @@ Optional:
 - **Your own models**: set `ITHACA_OLLAMA_URL` to an Ollama server. The Claude tab then works local-first, and
   Local AI, `/local` and Ask use only those models (OpenCode's hosted models are switched off). `ITHACA_MAIN_MODEL` (default `qwen3.5:9b`), `ITHACA_SMALL_MODEL`
   (`qwen2.5-coder:3b`) and `ITHACA_LOCAL_CONTEXT` (`24576`, the main model's `num_ctx`) tune the router.
+- **One tab** (`ITHACA_TABS=coding`): Ithaca shows only **Coding**, which is the Claude tab (Claude Code through the
+  router on your home model). A home window offers the project picker until a project is open; the projects that were
+  open in Coding come back after a restart. Local-only is switched on at every start, so nothing is handed to Claude.
+  The other tabs, their Alt keys, the menu's entries for them and tmux's own new-window and split keys are off; the
+  windows keep the group `claude`, so hooks, `ith-answer`, voice answers and Command Center's coding tasks work as
+  before. `ITHACA_SHELL=on` adds "Emergency shell" to the menu. Unset `ITHACA_TABS` to get every tab back.
 - **A llama.cpp server for the Claude tab**: set `ITHACA_MODEL_URL` to a `llama-server` (for example a Mac running Qwen4)
   and put its API key in `data/etc/model_key`. The Claude tab's router then sends its home-model requests there (its own
   router port, 8767), learning the model's name and context from the server; background requests (titles, summaries)

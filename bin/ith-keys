@@ -7,7 +7,10 @@ ith_load_theme
 cmd="${1:-}"; group="${2:-}"; width="${3:-120}"
 
 key()  { printf '#[bg=%s,fg=%s,bold] %s #[bg=%s,fg=%s,nobold] %s  ' "$2" "$ITH_BG" "$1" "$ITH_BAR" "$ITH_MUTED" "$3"; }
-always() { key "Alt K" "$ITH_CYAN" "menu"; key "Alt 1-6" "$ITH_CYAN" "tabs"; key "Alt P" "$ITH_CYAN" "project"; key "Alt ←→" "$ITH_CYAN" "switch"; }
+always() {
+  key "Alt K" "$ITH_CYAN" "menu"; ith_coding_only || key "Alt 1-7" "$ITH_CYAN" "tabs"
+  key "Alt P" "$ITH_CYAN" "project"; key "Alt ←→" "$ITH_CYAN" "switch"
+}
 
 printf '#[bg=%s]' "$ITH_BAR"
 if [ "${width:-120}" -lt 80 ] 2>/dev/null; then
@@ -18,7 +21,7 @@ always
 printf '#[fg=%s]│  ' "$ITH_LINE"
 # Agent tabs always show their agent's keys (after a restart the agent runs under a small launcher, so the
 # program in front can read as "bash"); other tabs go by the program in front.
-case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; ask) cmd=ith-ask ;; blackhat) cmd=ith-blackhat ;; esac
+case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; ask) cmd=ith-ask ;; blackhat) cmd=ith-blackhat ;; home) cmd=ith-home ;; esac
 case "$cmd" in
   claude|node)
     key Esc "$ITH_ACCENT2" stop; key "Shift Tab" "$ITH_ACCENT2" "auto-accept"; key /resume "$ITH_ACCENT2" "old chats"; key "?" "$ITH_ACCENT2" help ;;
@@ -32,6 +35,8 @@ case "$cmd" in
     key Enter "$ITH_ACCENT2" ask; key "/claude …" "$ITH_ACCENT2" "ask Claude"; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
   ith-blackhat)
     key Tab "$ITH_ACCENT2" "chat/tasks/live/links"; key "/big …" "$ITH_ACCENT2" "sub-agents"; key /merge "$ITH_ACCENT2" "bring in"; key /done "$ITH_ACCENT2" "GPU back"; key Esc "$ITH_ACCENT2" stop ;;
+  ith-home)
+    key Enter "$ITH_ACCENT2" "pick a project" ;;
   lazygit)
     key Space "$ITH_ACCENT2" stage; key c "$ITH_ACCENT2" commit; key P "$ITH_ACCENT2" push; key q "$ITH_ACCENT2" quit ;;
   *)

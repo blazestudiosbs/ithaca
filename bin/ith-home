@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# One-tab mode's home window (ITHACA_TABS=coding): shown until a project is open, and whenever you close the last.
+# Enter opens the project picker; the project opens in Coding (Claude Code on your home model).
+. /opt/ithaca/bin/ith-lib
+ith_load_theme
+model="$(ith_home_model_url)"
+while true; do
+  clear
+  printf '\n  \033[1mCoding\033[0m\n\n'
+  printf '  Open a project and the agent reads, edits and runs code in it, on your home model%s.\n' "${model:+ (${ITHACA_MODELS_LABEL:-models})}"
+  printf '  Nothing is handed to Claude or the cloud.\n\n'
+  case "$(ith_models_state)" in
+    up) printf '  The model is answering.\n' ;;
+    none) printf '  No home model is set up (ITHACA_MODEL_URL or ITHACA_OLLAMA_URL).\n' ;;
+    *) printf '  The model isn'"'"'t answering yet (the machine running it may be asleep).\n' ;;
+  esac
+  printf '\n  Enter: pick a project · Alt+P works anywhere · Alt+K: menu\n'
+  read -r _ || exit 0
+  /opt/ithaca/bin/ith-pick claude
+done

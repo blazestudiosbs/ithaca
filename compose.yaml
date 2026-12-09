@@ -22,6 +22,10 @@ services:
       # A llama.cpp llama-server for the Claude tab (e.g. a Mac running Qwen4); its key goes in data/etc/model_key.
       # When set, the Claude tab's router uses it instead of the Ollama server above. Leave empty to skip.
       ITHACA_MODEL_URL: ${ITHACA_MODEL_URL:-}
+      # "coding" = only the Coding tab (Claude Code on your home model, local-only); empty = every tab.
+      ITHACA_TABS: ${ITHACA_TABS:-}
+      # "on" lets the menu open a shell in one-tab mode, for emergencies.
+      ITHACA_SHELL: ${ITHACA_SHELL:-off}
       ITHACA_LOCAL_MODEL: ${ITHACA_LOCAL_MODEL:-}
       ITHACA_LOCAL_SMALL_MODEL: ${ITHACA_LOCAL_SMALL_MODEL:-}
       ITHACA_MODELS_LABEL: ${ITHACA_MODELS_LABEL:-models}

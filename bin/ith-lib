@@ -110,6 +110,15 @@ ith_models_state() {
   cat "$f" 2>/dev/null || echo down
 }
 
+# One tab (ITHACA_TABS=coding): only Coding, which is the Claude tab (its windows keep the group "claude", so hooks,
+# ith-answer and Command Center's tasks match them as before), plus a home window to pick a project from.
+# ITHACA_SHELL=on lets the menu open a shell for emergencies; otherwise there is none.
+ith_coding_only() { [ "${ITHACA_TABS:-}" = coding ]; }
+ith_tab_on() {
+  ith_coding_only || return 0
+  case "${1:-}" in claude|home) return 0 ;; shell) [ "${ITHACA_SHELL:-off}" = on ] ;; *) return 1 ;; esac
+}
+
 ith_refresh() {
   tmux list-clients -F '#{client_name}' 2>/dev/null | while read -r c; do tmux refresh-client -S -t "$c" 2>/dev/null; done
 }

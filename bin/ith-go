@@ -35,14 +35,19 @@ make_fixed() { # group -> window id
   mark "$id" "$1"; echo "$id"
 }
 
+off_tab() { tmux display-message -d 4000 "Only the Coding tab is on here (ITHACA_TABS=coding)."; exit 0; }
+
 case "${1:-}" in
   tab)
     group="${2:-shell}"; client="${3:-}"
+    ith_coding_only && [ "$group" = home ] && group=claude
+    ith_tab_on "$group" || off_tab
     case "$group" in
       claude|local)
         last="$(tmux show -qv -t "=$ITH_SESSION" "@ith_last_$group")"
         if [ -n "$last" ] && tmux list-windows -t "=$ITH_SESSION" -F '#{window_id}' | grep -qx "$last"; then tmux select-window -t "$last"
         elif id="$(find_window "$group")" && [ -n "$id" ]; then tmux select-window -t "$id"
+        elif ith_coding_only && id="$(find_window home)" && [ -n "$id" ]; then tmux select-window -t "$id"
         else picker "$group" "$client"; fi ;;
       *)
         id="$(find_window "$group")"; [ -n "$id" ] || id="$(make_fixed "$group")"
@@ -58,6 +63,7 @@ case "${1:-}" in
   open)
     group="${2:-claude}"; proj="${3:-}"; restore="${4:-}"
     [ -n "$proj" ] && [ -d "$ITH_PROJECTS/$proj" ] || { tmux display-message "No project called '$proj'"; exit 1; }
+    ith_tab_on "$group" || off_tab
     echo "$proj" > "$ITH_STATE/last_project"
     if [ "$group" = sidecar ]; then
       id="$(find_window sidecar)"; [ -n "$id" ] || id="$(make_fixed sidecar)"
@@ -68,7 +74,7 @@ case "${1:-}" in
     if [ -z "$id" ]; then
       dir="$(ith_worktree "$proj" "$group")"    # its own copy of the project, on branch ithaca/<agent>
       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n "$proj" -c "$dir" \
-           "/opt/ithaca/bin/ith-run $group $restore")
+           "${ITHACA_RUN_CMD:-/opt/ithaca/bin/ith-run} $group $restore")
       mark "$id" "$group" "$proj"; tmux set -w -t "$id" @ith_dir "$dir"
       "$0" save
     fi
