@@ -36,6 +36,10 @@ def ask(text):
                                         {"type": "text", "text": text}]}
 
 
+def image(size=300_000):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR" + "A" * size}}
+
+
 def body(messages, model="local-main", tools=(H, "Bash")):
     return {"model": model, "max_tokens": 32000, "messages": messages, "tools": [{"name": t} for t in tools]}
 
@@ -280,6 +284,25 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class Images(unittest.TestCase):
+    def test_an_image_counts_as_a_fixed_cost_not_its_characters(self):
+        plain = router.estimate_tokens(body([ask("look")]))
+        shot = router.estimate_tokens(body([{"role": "user", "content": [image(), {"type": "text", "text": "look"}]}]))
+        self.assertLess(shot - plain, router.IMAGE_TOKENS + 50)
+        self.assertGreater(shot - plain, router.IMAGE_TOKENS - 50)
+
+    def test_old_images_are_left_out_first_when_trimming(self):
+        messages = [{"role": "user", "content": [image(), {"type": "text", "text": "first"}]}]
+        for i in range(6):
+            messages += [use(i), result(i, text="y" * 400)]
+        messages += [ask("again"), use(9), result(9)]
+        convo = body(messages)
+        router.trim(convo, router.estimate_tokens(convo) - router.IMAGE_TOKENS + 10)
+        first = convo["messages"][0]["content"]
+        self.assertEqual(first[0], {"type": "text", "text": router.IMAGE_TRIMMED})
+        self.assertEqual(first[1]["text"], "first")
+
+
 class LlamaServer(unittest.TestCase):
     """With ITHACA_MODEL_URL, the router sends home-model requests to a llama-server, with its key."""
 
@@ -291,7 +314,7 @@ class LlamaServer(unittest.TestCase):
         self.seen = []
         seen = self.seen
         self.ctl = ctl = {"ratio": None, "ctx_fail": False}
-        self.fake_props = props = {"n_ctx": 32768}
+        self.fake_props = props = {"n_ctx": 32768, "vision": False}
 
         class Fake(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -312,7 +335,8 @@ class LlamaServer(unittest.TestCase):
                 if not self.authorized():
                     return self.reply(401, {"error": "no"})
                 answers = {"/health": {"status": "ok"}, "/v1/models": {"data": [{"id": "qwen4-test"}]},
-                           "/props": {"default_generation_settings": {"n_ctx": props["n_ctx"]}}}
+                           "/props": {"default_generation_settings": {"n_ctx": props["n_ctx"]},
+                                      "modalities": {"vision": props["vision"], "audio": False}}}
                 self.reply(200, answers.get(self.path, {}))
 
             def do_POST(self):
@@ -351,10 +375,10 @@ class LlamaServer(unittest.TestCase):
         self.fake.shutdown()
         self.tmp.cleanup()
 
-    def send(self, model):
+    def send(self, model, messages=None):
         import http.client
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-        conn.request("POST", "/v1/messages", json.dumps(body([ask("fix the bug")], model=model)),
+        conn.request("POST", "/v1/messages", json.dumps(body(messages or [ask("fix the bug")], model=model)),
                      {"content-type": "application/json"})
         response = conn.getresponse()
         data = response.read()
@@ -415,6 +439,29 @@ class LlamaServer(unittest.TestCase):
         self.r._server["asked"] -= 301
         self.assertTrue(self.r.ollama_up())
         self.assertEqual(self.r.CONTEXT, 65536)
+
+    def with_screenshot(self):
+        shot = {"role": "user", "content": [image(), {"type": "text", "text": "what's wrong on this screen?"}]}
+        return [ask("fix the bug"), use(1, "Read"), {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [image()]}]}, shot]
+
+    def test_images_reach_a_server_that_can_see_them(self):
+        self.fake_props["vision"] = True
+        status, data = self.send("local-main", self.with_screenshot())
+        self.assertEqual(status, 200, data)
+        sent = json.dumps(self.seen[-1]["body"]["messages"])
+        self.assertEqual(sent.count('"type": "image"'), 2)
+        self.assertNotIn("can't see images", sent)
+
+    def test_without_vision_images_become_a_note_saying_why(self):
+        status, data = self.send("local-main", self.with_screenshot())
+        self.assertEqual(status, 200, data)
+        messages = self.seen[-1]["body"]["messages"]
+        sent = json.dumps(messages)
+        self.assertNotIn('"type": "image"', sent)
+        self.assertEqual(sent.count("can't see images"), 2)
+        self.assertEqual(messages[-1]["content"][1]["text"], "what's wrong on this screen?")
+        self.assertEqual(messages[2]["content"][0]["tool_use_id"], "t1")     # the tool result keeps its call
 
     def test_a_wrong_key_means_the_home_model_is_down(self):
         Path(self.r.KEY_FILE).write_text("wrong")

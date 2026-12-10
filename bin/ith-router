@@ -57,6 +57,7 @@ LOCAL_ONLY_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expa
 LOCAL_ONLY_NOTE = ("Local-only mode is on: the hand_to_claude tool is switched off, so do the work yourself with the "
                    "home model. If the job is beyond you, say so plainly and stop.")
 TRIMMED = "[older output removed so the conversation fits the local model]"
+IMAGE_TRIMMED = "[an image was here; left out so the conversation fits the local model]"
 # The owner's working rules for the home (qwen) models; added only to what goes to them, never to Claude.
 RULES_FILE = os.environ.get("ITHACA_MODEL_RULES", "/opt/ithaca/config/opencode/QWEN.md")
 
@@ -82,9 +83,16 @@ def log(**entry) -> None:
 
 
 # --------------------------------------------------------------------------- reading a conversation
+# An image is sent as base64 (a screenshot: a few hundred thousand characters) but costs the model a fixed number
+# of tokens once its vision add-on has read it, so it is counted as that, never by its characters.
+IMAGE_TOKENS = int(os.environ.get("ITHACA_IMAGE_TOKENS", "1600"))
+IMAGE_DATA = re.compile(r'"data": "[A-Za-z0-9+/=_-]{256,}"')
+
+
 def estimate_tokens(body: dict) -> int:
-    size = len(json.dumps(body.get("system", ""))) + len(json.dumps(body.get("messages", []))) + len(json.dumps(body.get("tools", [])))
-    return int(size / CHARS_PER_TOKEN * _scale["value"])
+    text = json.dumps(body.get("system", "")) + json.dumps(body.get("messages", [])) + json.dumps(body.get("tools", []))
+    text, images = IMAGE_DATA.subn('"data": ""', text)
+    return int((len(text) / CHARS_PER_TOKEN + images * IMAGE_TOKENS) * _scale["value"])
 
 
 # A llama-server counts exactly (POST /v1/messages/count_tokens only tokenizes, in milliseconds). Its count can be well
@@ -218,7 +226,12 @@ def trim(body: dict, budget: int) -> int:
             break
         if i in protected:
             continue
-        for b in blocks(message):
+        content = blocks(message)
+        for j, b in enumerate(content):
+            if b.get("type") == "image" and isinstance(message.get("content"), list):
+                content[j] = {"type": "text", "text": IMAGE_TRIMMED}
+                cut += 1
+        for b in content:
             if b.get("type") == "tool_result" and result_text(b) != TRIMMED:
                 b["content"] = TRIMMED
                 cut += 1
@@ -392,6 +405,67 @@ def connect(timeout: float) -> http.client.HTTPConnection:
     url = urllib.parse.urlparse(OLLAMA)
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     return cls(url.hostname, url.port or (443 if url.scheme == "https" else 80), timeout=timeout)
+
+
+_vision: dict = {}   # model -> (can it read images, when asked)
+
+
+def sees_images(model: str) -> bool:
+    """Whether the model the request goes to can read images: a llama-server started with a vision add-on says so
+    in /props; Ollama lists "vision" in a model's capabilities. Asked again every 5 minutes; unknown = no."""
+    known = _vision.get(model)
+    if known and time.time() - known[1] < 300:
+        return known[0]
+    if LLAMA:
+        props = get_json("/props")
+        if props is None:
+            return bool(known and known[0])
+        seen = bool((props.get("modalities") or {}).get("vision"))
+    else:
+        try:
+            conn = connect(10)
+            conn.request("POST", "/api/show", json.dumps({"model": model}).encode(), {"content-type": "application/json"})
+            response = conn.getresponse()
+            data = json.loads(response.read() or b"{}") if response.status == 200 else {}
+            conn.close()
+        except (OSError, ValueError):
+            return bool(known and known[0])
+        seen = "vision" in (data.get("capabilities") or [])
+    _vision[model] = (seen, time.time())
+    return seen
+
+
+NO_VISION = ("[The person attached an image here, but the home model ({model}) can't see images, so it was left out. "
+             "Say so, and ask them to describe what it shows or to send it with !claude.]")
+
+
+def any_image(body: dict) -> bool:
+    return '"type": "image"' in json.dumps(body.get("messages", []))
+
+
+def without_images(body: dict, model: str) -> int:
+    """Replaces every image (the person's, or one a tool such as Read returned) with a note saying why it is
+    missing. Returns how many were replaced."""
+    note = {"type": "text", "text": NO_VISION.format(model=model or "this model")}
+    count = 0
+
+    def clean(content: list) -> list:
+        nonlocal count
+        out = []
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "image":
+                count += 1
+                out.append(dict(note))
+                continue
+            if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                b = dict(b, content=clean(b["content"]))
+            out.append(b)
+        return out
+
+    for message in body.get("messages", []):
+        if isinstance(message.get("content"), list):
+            message["content"] = clean(message["content"])
+    return count
 
 
 # --------------------------------------------------------------------------- deciding
@@ -588,6 +662,8 @@ class Handler(BaseHTTPRequestHandler):
         body.pop("context_management", None)
         if LLAMA and model == SMALL and decision_small(requested):
             body["chat_template_kwargs"] = {"enable_thinking": False}   # titles and summaries: no thinking first
+        if any_image(body) and not sees_images(model):
+            log(route="note", reason="images left out: the home model can't see them", images=without_images(body, model))
         raw = json.dumps(body).encode()
         try:
             conn = connect(900)
