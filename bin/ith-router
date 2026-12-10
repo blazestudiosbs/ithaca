@@ -32,6 +32,7 @@ Every decision is appended to route.jsonl (time, model, reason, size; never prom
 from __future__ import annotations
 
 import argparse
+import copy
 import http.client
 import json
 import os
@@ -83,7 +84,14 @@ def log(**entry) -> None:
 # --------------------------------------------------------------------------- reading a conversation
 def estimate_tokens(body: dict) -> int:
     size = len(json.dumps(body.get("system", ""))) + len(json.dumps(body.get("messages", []))) + len(json.dumps(body.get("tools", [])))
-    return int(size / CHARS_PER_TOKEN)
+    return int(size / CHARS_PER_TOKEN * _scale["value"])
+
+
+# A llama-server counts exactly (POST /v1/messages/count_tokens only tokenizes, in milliseconds). Its count can be well
+# above the character estimate (Claude Code's tool schemas: ~16% more), and a request that only fits by the estimate
+# runs the whole prompt for minutes and then fails "context size exceeded" partway into the reply. So with a
+# llama-server the fitted request is counted, and the estimate learns the ratio and fits again when it is over.
+_scale = {"value": 1.0}
 
 
 def blocks(message: dict) -> list:
@@ -322,6 +330,24 @@ def get_json(path: str, timeout: float = 5) -> dict | None:
         return None
 
 
+def count_tokens(body: dict) -> int | None:
+    """The llama-server's exact count of this request (None: not a llama-server, or it didn't say)."""
+    if not LLAMA:
+        return None
+    try:
+        conn = connect(30)
+        fields = {k: body[k] for k in ("model", "system", "messages", "tools") if k in body}
+        fields["model"] = MAIN or fields.get("model", "")
+        conn.request("POST", "/v1/messages/count_tokens", json.dumps(fields).encode(), upstream_headers())
+        response = conn.getresponse()
+        data = json.loads(response.read() or b"{}") if response.status == 200 else {}
+        conn.close()
+        value = data.get("input_tokens")
+        return value if isinstance(value, int) and value > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
 _server: dict = {}   # what the llama-server said about itself: model name and context, asked once
 
 
@@ -402,13 +428,20 @@ def _decide(body: dict) -> dict:
     if streak >= STUCK_ERRORS:
         return {"route": "claude", "reason": f"the last {streak} tool calls failed", "errors": errors[:3]}
     budget = CONTEXT - min(int(body.get("max_tokens") or MAX_OUTPUT), MAX_OUTPUT) - 1500
-    whole = list(messages)
-    cut = trim(body, budget) if estimate_tokens(body) > budget else 0
-    dropped = drop_oldest(body, budget) if estimate_tokens(body) > budget else 0
-    if estimate_tokens(body) > budget:
-        body["messages"] = whole   # Claude gets the whole story, not the cut-down one
-        return {"route": "claude", "reason": "the conversation no longer fits the local model"}
-    return {"route": "main", "reason": "local first", "trimmed": cut, "dropped": dropped}
+    whole = copy.deepcopy(messages)   # trimming edits blocks in place
+    for _ in range(4):
+        body["messages"] = copy.deepcopy(whole)
+        cut = trim(body, budget) if estimate_tokens(body) > budget else 0
+        dropped = drop_oldest(body, budget) if estimate_tokens(body) > budget else 0
+        if estimate_tokens(body) > budget:
+            break
+        real = count_tokens(body)
+        if real is None or real <= budget:
+            return {"route": "main", "reason": "local first", "trimmed": cut, "dropped": dropped}
+        # over by the real count: learn how far off the estimate is (plus a little) and fit again
+        _scale["value"] = min(3.0, _scale["value"] * real / max(1, estimate_tokens(body)) * 1.03)
+    body["messages"] = whole   # Claude gets the whole story, not the cut-down one
+    return {"route": "claude", "reason": "the conversation no longer fits the local model"}
 
 
 def stay_local(decision: dict) -> dict:
@@ -565,6 +598,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(529, {"type": "error", "error": {"type": "overloaded_error",
                                     "message": f"The home model didn't answer ({exc}). Try again" + (
                                         "." if local_only() else ", or start with !claude.")}})
+        if upstream.status >= 400:
+            raw_error = upstream.read(20000)
+            conn.close()
+            if b"context size" in raw_error.lower() or b"exceed_context" in raw_error.lower():
+                # still too big for the server: widen the margin for next time, and answer with an error Claude Code
+                # doesn't retry (it retries a 500 nine times, each running the whole prompt again)
+                _scale["value"] = min(3.0, _scale["value"] * 1.1)
+                log(route="error", reason="home model: context size exceeded", scale=round(_scale["value"], 2))
+                return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message":
+                                  "prompt is too long for the home model; send your message again (it will be cut to "
+                                  "fit) or type /compact"}})
+            self.send_response(upstream.status)
+            if upstream.getheader("content-type"):
+                self.send_header("content-type", upstream.getheader("content-type"))
+            self.send_header("content-length", str(len(raw_error)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw_error)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         self.send_response(upstream.status)
         for key in ("content-type",):
             if upstream.getheader(key):

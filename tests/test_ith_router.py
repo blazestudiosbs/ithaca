@@ -290,6 +290,7 @@ class LlamaServer(unittest.TestCase):
 
         self.seen = []
         seen = self.seen
+        self.ctl = ctl = {"ratio": None, "ctx_fail": False}
 
         class Fake(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -315,9 +316,17 @@ class LlamaServer(unittest.TestCase):
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+                if self.path == "/v1/messages/count_tokens":   # a tokenizer that counts more than the estimate
+                    if ctl["ratio"] is None:
+                        return self.reply(404, {"error": "no"})
+                    size = sum(len(json.dumps(body.get(k, ""))) for k in ("system", "messages", "tools"))
+                    return self.reply(200, {"input_tokens": int(size / 4 * ctl["ratio"])})
                 seen.append({"auth": self.headers.get("authorization"), "body": body})
                 if not self.authorized():
                     return self.reply(401, {"error": "no"})
+                if ctl["ctx_fail"]:
+                    return self.reply(500, {"error": {"code": 500, "message": "Context size has been exceeded.",
+                                                      "type": "server_error"}})
                 self.reply(200, {"id": "m", "type": "message", "role": "assistant", "model": body["model"],
                                  "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {}})
 
@@ -362,6 +371,39 @@ class LlamaServer(unittest.TestCase):
         self.assertNotIn("chat_template_kwargs", main["body"])            # real work keeps its thinking
         self.send("local-small")
         self.assertEqual(self.seen[-1]["body"]["chat_template_kwargs"], {"enable_thinking": False})
+
+    def long_conversation(self):
+        messages = [ask("fix the bug")]
+        for i in range(60):   # ~60 x 2,000 chars of tool output: well over a 32k context's budget by the real count
+            messages += [use(i), result(i, text="x" * 2000)]
+        messages.append(ask("carry on"))
+        return messages
+
+    def test_a_request_that_fits_only_by_the_estimate_is_fitted_again_by_the_real_count(self):
+        self.assertTrue(self.r.ollama_up())
+        self.ctl["ratio"] = 1.4
+        self.r.CONTEXT = 20000
+        convo = body(self.long_conversation())
+        decision = self.r.decide(convo)
+        self.assertEqual(decision["route"], "main")
+        budget = self.r.CONTEXT - self.r.MAX_OUTPUT - 1500
+        self.assertLessEqual(self.r.count_tokens(convo), budget)        # fits by the server's own count
+        self.assertGreater(self.r._scale["value"], 1.3)                 # and the estimate learned the ratio
+
+    def test_without_a_count_the_estimate_decides(self):
+        self.assertTrue(self.r.ollama_up())
+        self.r.CONTEXT = 20000
+        convo = body(self.long_conversation())
+        self.assertEqual(self.r.decide(convo)["route"], "main")
+        self.assertEqual(self.r._scale["value"], 1.0)
+
+    def test_context_exceeded_is_answered_with_an_error_claude_code_does_not_retry(self):
+        self.assertTrue(self.r.ollama_up())
+        self.ctl["ctx_fail"] = True
+        status, data = self.send("local-main")
+        self.assertEqual(status, 400, data)
+        self.assertIn(b"prompt is too long", data)
+        self.assertGreater(self.r._scale["value"], 1.0)
 
     def test_a_wrong_key_means_the_home_model_is_down(self):
         Path(self.r.KEY_FILE).write_text("wrong")
