@@ -291,6 +291,7 @@ class LlamaServer(unittest.TestCase):
         self.seen = []
         seen = self.seen
         self.ctl = ctl = {"ratio": None, "ctx_fail": False}
+        self.fake_props = props = {"n_ctx": 32768}
 
         class Fake(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -311,7 +312,7 @@ class LlamaServer(unittest.TestCase):
                 if not self.authorized():
                     return self.reply(401, {"error": "no"})
                 answers = {"/health": {"status": "ok"}, "/v1/models": {"data": [{"id": "qwen4-test"}]},
-                           "/props": {"default_generation_settings": {"n_ctx": 32768}}}
+                           "/props": {"default_generation_settings": {"n_ctx": props["n_ctx"]}}}
                 self.reply(200, answers.get(self.path, {}))
 
             def do_POST(self):
@@ -404,6 +405,16 @@ class LlamaServer(unittest.TestCase):
         self.assertEqual(status, 400, data)
         self.assertIn(b"prompt is too long", data)
         self.assertGreater(self.r._scale["value"], 1.0)
+
+    def test_a_new_context_on_the_server_is_learned_without_a_restart(self):
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual(self.r.CONTEXT, 32768)
+        self.fake_props["n_ctx"] = 65536
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual(self.r.CONTEXT, 32768)              # not asked again straight away
+        self.r._server["asked"] -= 301
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual(self.r.CONTEXT, 65536)
 
     def test_a_wrong_key_means_the_home_model_is_down(self):
         Path(self.r.KEY_FILE).write_text("wrong")

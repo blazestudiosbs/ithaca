@@ -354,7 +354,7 @@ _server: dict = {}   # what the llama-server said about itself: model name and c
 def server_facts() -> None:
     """A llama-server runs one model: learn its name and context (the env settings win when given)."""
     global MAIN, SMALL, CONTEXT
-    if not LLAMA or _server.get("asked"):
+    if not LLAMA or time.time() - _server.get("asked", 0) < 300:   # asked again every 5 minutes (a restart may change it)
         return
     models = get_json("/v1/models") or {}
     name = next((m.get("id") for m in models.get("data") or [] if m.get("id")), "")
@@ -362,7 +362,7 @@ def server_facts() -> None:
     n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
     if not name:
         return   # not answering yet: ask again next time
-    _server["asked"] = True
+    _server["asked"] = time.time()
     MAIN = MAIN or name
     SMALL = SMALL or name
     if isinstance(n_ctx, int) and n_ctx > 0 and not os.environ.get("ITHACA_LOCAL_CONTEXT"):
