@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Claude's checklist, in a pane beside its conversation.
+
+  ith-checklist serve           the `checklist` tool (an MCP server over stdio) every Claude window gets
+  ith-checklist watch <pane>    draw that Claude pane's checklist and redraw it when it changes (the side pane)
+  ith-checklist toggle [pane]   open or close the side pane in that pane's window (Alt+L)
+  ith-checklist show <pane>     print the checklist once
+
+Claude Code in Ithaca has no task list of its own, so Claude keeps one through this tool: it sends the whole list
+(each step with todo, doing, done, skipped or blocked) when it starts a job of several steps and again whenever a
+step changes. The list is kept per Claude pane in ~/.local/state/ithaca/checklists/<pane>.json, with the Claude
+process's id so a list from an earlier Claude in a reused pane isn't shown. The first list a window gets opens the
+side pane there when the window is wide enough; Alt+L closes it or brings it back. The pane only shows the list:
+keys typed into it are ignored.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ithaca"
+CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ithaca"
+LISTS = STATE / "checklists"
+THEMES = Path(os.environ.get("ITHACA_HOME", "/opt/ithaca")) / "themes"
+STATUSES = ("todo", "doing", "done", "skipped", "blocked")
+MAX_ITEMS = 40
+MAX_TEXT = 200
+PANE_ID = re.compile(r"^%\d+$")
+MIN_WIDTH = 110          # a window narrower than this doesn't open the pane by itself (Alt+L still does)
+SELF = os.path.realpath(__file__)
+
+TOOL = {
+    "name": "checklist",
+    "description": (
+        "Show your plan as a checklist in a pane beside this conversation, so the person can follow the work. "
+        "For any job with 3 or more steps, call it with every step before you start, then again with the whole "
+        "list each time a step starts, finishes, is skipped or gets blocked. Keep each step short (one line). "
+        "Exactly one step should be 'doing' while you work. Send the full list every time: it replaces the old one."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "What the job is, in a few words."},
+            "items": {
+                "type": "array",
+                "description": "Every step, in order.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "step": {"type": "string", "description": "The step, in one short line."},
+                        "status": {"type": "string", "enum": list(STATUSES)},
+                        "note": {"type": "string", "description": "Optional: why it's blocked or skipped, or a result."},
+                    },
+                    "required": ["step", "status"],
+                },
+            },
+        },
+        "required": ["items"],
+    },
+}
+
+
+# ---- the list itself --------------------------------------------------------------------------------------------
+
+def clean(args: dict) -> dict:
+    """Check and tidy what the model sent. Raises ValueError with a message the model can act on."""
+    items = args.get("items")
+    if isinstance(items, str):                   # small models sometimes send the array as a JSON string
+        try:
+            items = json.loads(items)
+        except ValueError:
+            raise ValueError("items must be a list of {step, status} objects")
+    if not isinstance(items, list) or not items:
+        raise ValueError("items must be a non-empty list of {step, status} objects")
+    out = []
+    for raw in items[:MAX_ITEMS]:
+        if isinstance(raw, str):
+            raw = {"step": raw, "status": "todo"}
+        if not isinstance(raw, dict):
+            raise ValueError("each item must be an object with step and status")
+        step = " ".join(str(raw.get("step") or raw.get("text") or raw.get("content") or "").split())[:MAX_TEXT]
+        if not step:
+            raise ValueError("each item needs a step (a short line saying what it is)")
+        status = str(raw.get("status") or "todo").strip().lower().replace("_", " ")
+        status = {"in progress": "doing", "pending": "todo", "completed": "done", "complete": "done",
+                  "cancelled": "skipped", "canceled": "skipped", "failed": "blocked"}.get(status, status)
+        if status not in STATUSES:
+            raise ValueError(f"status must be one of {', '.join(STATUSES)} (got {raw.get('status')!r})")
+        item = {"step": step, "status": status}
+        note = " ".join(str(raw.get("note") or "").split())[:MAX_TEXT]
+        if note:
+            item["note"] = note
+        out.append(item)
+    title = " ".join(str(args.get("title") or "").split())[:80]
+    return {"title": title, "items": out}
+
+
+def list_path(pane: str) -> Path:
+    return LISTS / f"{pane.lstrip('%')}.json"
+
+
+def alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def save(pane: str, data: dict, owner: int) -> None:
+    LISTS.mkdir(parents=True, exist_ok=True)
+    data = {**data, "pid": owner, "updated": int(time.time())}
+    tmp = list_path(pane).with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, list_path(pane))
+    for old in LISTS.glob("*.json"):            # lists whose Claude has gone
+        if old != list_path(pane):
+            try:
+                if not alive(json.loads(old.read_text(encoding="utf-8")).get("pid")):
+                    old.unlink()
+            except (OSError, ValueError):
+                pass
+
+
+def load(pane: str) -> dict | None:
+    try:
+        data = json.loads(list_path(pane).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if alive(data.get("pid")) and data.get("items") else None
+
+
+def summary(data: dict) -> str:
+    items = data["items"]
+    done = sum(i["status"] in ("done", "skipped") for i in items)
+    doing = [i["step"] for i in items if i["status"] == "doing"]
+    text = f"{done} of {len(items)} done"
+    if doing:
+        text += f"; now: {doing[0]}"
+    blocked = sum(i["status"] == "blocked" for i in items)
+    if blocked:
+        text += f"; {blocked} blocked"
+    return text
+
+
+# ---- tmux ---------------------------------------------------------------------------------------------------------
+
+def tmux(*args: str) -> str:
+    try:
+        done = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def side_pane(pane: str) -> str:
+    """The checklist pane already showing in `pane`'s window, if any."""
+    for line in tmux("list-panes", "-t", pane, "-F", "#{pane_id} #{@ith_checklist}").splitlines():
+        pid, _, mark = line.partition(" ")
+        if mark == pane:
+            return pid
+    return ""
+
+
+def open_pane(pane: str, focus: bool = False) -> str:
+    cmd = f"exec {SELF} watch {pane}"
+    args = ["split-window", "-h", "-l", "34%", "-P", "-F", "#{pane_id}", "-t", pane]
+    if not focus:
+        args.insert(1, "-d")
+    new = tmux(*args, cmd)
+    if new:
+        tmux("set", "-p", "-t", new, "@ith_checklist", pane)
+        tmux("select-pane", "-d", "-t", new)        # display only: typing there does nothing
+    return new
+
+
+def toggle(pane: str) -> str:
+    if not pane:
+        pane = tmux("display", "-p", "#{pane_id}")
+    mark = tmux("display", "-p", "-t", pane, "#{@ith_checklist}")
+    if mark:                                           # Alt+L pressed in the checklist pane itself
+        tmux("kill-pane", "-t", pane)
+        return "closed"
+    existing = side_pane(pane)
+    if existing:
+        tmux("kill-pane", "-t", existing)
+        STATE.mkdir(parents=True, exist_ok=True)
+        (STATE / f"checklist-hidden-{pane.lstrip('%')}").touch()
+        return "closed"
+    try:
+        (STATE / f"checklist-hidden-{pane.lstrip('%')}").unlink()
+    except OSError:
+        pass
+    return "opened" if open_pane(pane) else "couldn't open"
+
+
+def maybe_open(pane: str) -> None:
+    """After a new list: open the side pane unless it's there, the person closed it, or the window is narrow."""
+    if not PANE_ID.match(pane or "") or side_pane(pane):
+        return
+    if (STATE / f"checklist-hidden-{pane.lstrip('%')}").exists():
+        return
+    try:
+        width = int(tmux("display", "-p", "-t", pane, "#{window_width}") or 0)
+    except ValueError:
+        width = 0
+    if width >= MIN_WIDTH:
+        open_pane(pane)
+
+
+# ---- drawing --------------------------------------------------------------------------------------------------------
+
+def theme() -> dict:
+    name = ""
+    try:
+        name = (CONF / "theme").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    path = THEMES / f"{name}.sh"
+    if not re.match(r"^[a-z]+$", name) or not path.exists():
+        path = THEMES / "holo.sh"
+    colours = {}
+    try:
+        for key, value in re.findall(r"(ITH_[A-Z0-9]+)=(#[0-9a-fA-F]{6})", path.read_text(encoding="utf-8")):
+            colours[key] = value
+    except OSError:
+        pass
+    return colours
+
+
+def fg(hexcolour: str | None) -> str:
+    if not hexcolour:
+        return ""
+    r, g, b = (int(hexcolour[i:i + 2], 16) for i in (1, 3, 5))
+    return f"\033[38;2;{r};{g};{b}m"
+
+
+def wrap(text: str, width: int) -> list[str]:
+    words, lines, line = text.split(), [], ""
+    for word in words:
+        while len(word) > width:
+            if line:
+                lines.append(line)
+                line = ""
+            lines.append(word[:width])
+            word = word[width:]
+        if not line:
+            line = word
+        elif len(line) + 1 + len(word) <= width:
+            line += " " + word
+        else:
+            lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
+    return lines or [""]
+
+
+MARKS = {"todo": "○", "doing": "◐", "done": "●", "skipped": "⊘", "blocked": "✕"}
+
+
+def render(data: dict | None, width: int, colours: dict | None = None, plain: bool = False) -> list[str]:
+    c = {} if plain else (colours or {})
+    reset = "" if plain else "\033[0m"
+    tone = {"todo": c.get("ITH_MUTED"), "doing": c.get("ITH_CYAN"), "done": c.get("ITH_GREEN"),
+            "skipped": c.get("ITH_DIM"), "blocked": c.get("ITH_RED")}
+    width = max(16, width)
+    out = []
+    if not data:
+        out += [f"{fg(c.get('ITH_ACCENT2'))}Checklist{reset}", ""]
+        out += [f"{fg(c.get('ITH_DIM'))}{line}{reset}" for line in
+                wrap("No checklist yet. Claude keeps one here for jobs of several steps.", width)]
+        out += [""] + [f"{fg(c.get('ITH_DIM'))}{line}{reset}" for line in wrap("Alt+L hides this pane.", width)]
+        return out
+    title = data.get("title") or "Checklist"
+    out += [f"{fg(c.get('ITH_ACCENT2'))}{line}{reset}" for line in wrap(title, width)]
+    out.append(f"{fg(c.get('ITH_DIM'))}{summary(data)[:width]}{reset}")
+    out.append("")
+    for n, item in enumerate(data["items"], 1):
+        status = item["status"]
+        lead = f"{MARKS[status]} "
+        body = wrap(item["step"], width - 2)
+        colour = fg(tone[status])
+        text_colour = fg(c.get("ITH_TEXT")) if status == "doing" else colour
+        out.append(f"{colour}{lead}{reset}{text_colour}{body[0]}{reset}")
+        out += [f"  {text_colour}{line}{reset}" for line in body[1:]]
+        if item.get("note"):
+            out += [f"  {fg(c.get('ITH_DIM'))}{line}{reset}" for line in wrap(item["note"], width - 2)]
+    stamp = time.strftime("%H:%M", time.localtime(data.get("updated") or time.time()))
+    out += ["", f"{fg(c.get('ITH_DIM'))}updated {stamp} · Alt+L hides{reset}"]
+    return out
+
+
+def watch(pane: str) -> int:
+    if not PANE_ID.match(pane or ""):
+        print("Usage: ith-checklist watch %<pane>")
+        return 2
+    sys.stdout.write("\033[?25l")                   # no cursor
+    last = None
+    try:
+        while True:
+            if not tmux("display", "-p", "-t", pane, "#{pane_id}"):
+                return 0                             # Claude's pane is gone: so is this one
+            try:
+                stamp = list_path(pane).stat().st_mtime
+            except OSError:
+                stamp = 0
+            size = os.get_terminal_size() if sys.stdout.isatty() else os.terminal_size((40, 30))
+            key = (stamp, size, (CONF / "theme").stat().st_mtime if (CONF / "theme").exists() else 0)
+            if key != last:
+                last = key
+                lines = render(load(pane), size.columns - 2, theme())
+                sys.stdout.write("\033[H\033[2J" + "\n".join(" " + line for line in lines[:max(1, size.lines - 1)]))
+                sys.stdout.flush()
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        sys.stdout.write("\033[?25h")
+
+
+# ---- the MCP server -------------------------------------------------------------------------------------------------
+
+def reply(msg_id, result=None, error=None) -> None:
+    message = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        message["error"] = error
+    else:
+        message["result"] = result
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def call(args: dict, pane: str, owner: int) -> tuple[str, bool]:
+    try:
+        data = clean(args)
+    except ValueError as exc:
+        return f"The checklist wasn't updated: {exc}.", True
+    if not PANE_ID.match(pane or ""):
+        return ("Checklist noted, but this Claude isn't running in an Ithaca window, so there's no pane to show it "
+                f"in ({summary(data)})."), False
+    save(pane, data, owner)
+    maybe_open(pane)
+    return f"Checklist shown beside the conversation: {summary(data)}.", False
+
+
+def serve() -> int:
+    pane = os.environ.get("TMUX_PANE", "")
+    owner = os.getppid()                             # the Claude process this server belongs to
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, msg_id = msg.get("method"), msg.get("id")
+        if msg_id is None:
+            continue
+        if method == "initialize":
+            reply(msg_id, {"protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                           "capabilities": {"tools": {}}, "serverInfo": {"name": "checklist", "version": "1"}})
+        elif method == "tools/list":
+            reply(msg_id, {"tools": [TOOL]})
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            if params.get("name") != "checklist":
+                reply(msg_id, error={"code": -32602, "message": "unknown tool"})
+                continue
+            text, failed = call(params.get("arguments") or {}, pane, owner)
+            reply(msg_id, {"content": [{"type": "text", "text": text}], "isError": failed})
+        elif method == "ping":
+            reply(msg_id, {})
+        else:
+            reply(msg_id, error={"code": -32601, "message": f"no method {method}"})
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "serve":
+        return serve()
+    if cmd == "watch":
+        return watch(argv[2] if len(argv) > 2 else "")
+    if cmd == "toggle":
+        result = toggle(argv[2] if len(argv) > 2 else "")   # no pane given: the active one (the palette's popup has none)
+        if result == "couldn't open":
+            tmux("display-message", "Couldn't open the checklist pane here.")
+        return 0
+    if cmd == "show":
+        pane = argv[2] if len(argv) > 2 else os.environ.get("TMUX_PANE", "")
+        print("\n".join(render(load(pane), 60, plain=True)))
+        return 0
+    print(__doc__.strip().split("\n\n")[1])
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -24,7 +24,7 @@ printf '#[fg=%s]│  ' "$ITH_LINE"
 case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; ask) cmd=ith-ask ;; blackhat) cmd=ith-blackhat ;; home) cmd=ith-home ;; esac
 case "$cmd" in
   claude|node)
-    key Esc "$ITH_ACCENT2" stop; key "Shift Tab" "$ITH_ACCENT2" "auto-accept"; key /resume "$ITH_ACCENT2" "old chats"; key "?" "$ITH_ACCENT2" help ;;
+    key Esc "$ITH_ACCENT2" stop; key "Shift Tab" "$ITH_ACCENT2" "auto-accept"; key /resume "$ITH_ACCENT2" "old chats"; key "Alt L" "$ITH_ACCENT2" checklist; key "?" "$ITH_ACCENT2" help ;;
   opencode)
     key Tab "$ITH_ACCENT2" "build/plan"; key Esc "$ITH_ACCENT2" stop; key /sessions "$ITH_ACCENT2" "old chats"; key /models "$ITH_ACCENT2" model ;;
   sidecar)

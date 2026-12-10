@@ -90,6 +90,8 @@ case "${1:-}" in
     tmux select-window -t "${ids[$n]}" ;;
 
   click)
+    # the pane the buttons type into: the window's own program, never the checklist pane beside it
+    agent_pane() { tmux list-panes -t "=$ITH_SESSION:" -F '#{pane_id}|#{@ith_checklist}' | awk -F'|' '$2=="" {print $1; exit}'; }
     range="${2:-}"; client="${3:-}"
     case "$range" in
       tab:*)  "$0" tab "${range#tab:}" "$client" ;;
@@ -100,8 +102,8 @@ case "${1:-}" in
       act:prev) "$0" cycle -1 ;;
       act:next) "$0" cycle 1 ;;
       act:scrollexit) [ "$(tmux display -p -t "=$ITH_SESSION:" '#{pane_in_mode}')" = 1 ] && tmux send-keys -t "=$ITH_SESSION:" -X cancel ;;
-      send:*) tmux send-keys -t "=$ITH_SESSION:" "${range#send:}" ;;
-      type:*) tmux send-keys -t "=$ITH_SESSION:" -l "${range#type:}"; tmux send-keys -t "=$ITH_SESSION:" Enter ;;
+      send:*) tmux send-keys -t "$(agent_pane)" "${range#send:}" ;;
+      type:*) t="$(agent_pane)"; tmux send-keys -t "$t" -l "${range#type:}"; tmux send-keys -t "$t" Enter ;;
     esac ;;
 
   remember)

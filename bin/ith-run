@@ -63,18 +63,26 @@ routed_claude() {
       "$cfg/.claude.json" "$HOME/.claude.json" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && mv "$tmp" "$cfg/.claude.json" || rm -f "$tmp"
   fi
   local mcp="$ITH_STATE/handoff-mcp.json"
-  printf '{"mcpServers":{"handoff":{"command":"/opt/ithaca/bin/ith-handoff","env":{"ITHACA_ROUTE_LOG":"%s"}}}}\n' "$log" > "$mcp"
+  printf '{"mcpServers":{"handoff":{"command":"/opt/ithaca/bin/ith-handoff","env":{"ITHACA_ROUTE_LOG":"%s"}},"checklist":{"command":"/opt/ithaca/bin/ith-checklist","args":["serve"]}}}\n' "$log" > "$mcp"
   CLAUDE_CONFIG_DIR="$cfg" ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_API_KEY= \
   ANTHROPIC_MODEL=local-main ANTHROPIC_SMALL_FAST_MODEL=local-small ANTHROPIC_DEFAULT_HAIKU_MODEL=local-small \
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 MCP_TOOL_TIMEOUT=1900000 ENABLE_TOOL_SEARCH=false \
-    claude --strict-mcp-config --mcp-config "$mcp" --append-system-prompt "$(cat /opt/ithaca/config/claude/local-first.md)" \
-      --allowedTools "mcp__handoff__hand_to_claude${ITHACA_EXTRA_ALLOWED:+,$ITHACA_EXTRA_ALLOWED}" --disallowedTools "WebSearch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit" "$@"
+    claude --strict-mcp-config --mcp-config "$mcp" --append-system-prompt "$(cat /opt/ithaca/config/claude/local-first.md /opt/ithaca/config/claude/ithaca.md)" \
+      --allowedTools "mcp__handoff__hand_to_claude,mcp__checklist__checklist${ITHACA_EXTRA_ALLOWED:+,$ITHACA_EXTRA_ALLOWED}" --disallowedTools "WebSearch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit" "$@"
+}
+# The real Claude (your own login): Ithaca's checklist tool and house rules added, nothing else changed.
+plain_claude() {
+  local mcp="$ITH_STATE/checklist-mcp.json"
+  mkdir -p "$ITH_STATE"
+  printf '{"mcpServers":{"checklist":{"command":"/opt/ithaca/bin/ith-checklist","args":["serve"]}}}\n' > "$mcp"
+  claude --mcp-config "$mcp" --allowedTools mcp__checklist__checklist \
+    --append-system-prompt "$(cat /opt/ithaca/config/claude/ithaca.md)" "$@"
 }
 case "$group" in
   claude)
     command -v claude >/dev/null || { echo "Claude Code isn't installed yet. Restart the workspace or run: curl -fsSL https://claude.ai/install.sh | bash"; read -r; exit 1; }
     if local_only && ! local_first; then wait_for_home_models || exit 0; fi
-    if local_first; then agent=routed_claude; else agent=claude; fi
+    if local_first; then agent=routed_claude; else agent=plain_claude; fi
     if [ "$restore" = restore ]; then resume "$agent"; else run "$agent"; fi ;;
   task)
     # A coding task from Command Center, in its own copy of the project. Command Center picked the machine:
@@ -92,8 +100,8 @@ case "$group" in
     if local_first; then
       ITHACA_EXTRA_ALLOWED="Bash(python3 -m unittest:*),Bash(python -m unittest:*),Bash(python3 -m pytest:*),Bash(python -m pytest:*),Bash(pytest:*),Bash(npm test:*),Bash(npm run test:*),Bash(npm run build:*),Bash(npm run lint:*),Bash(python3 test_*),Bash(python test_*),Bash(node --test:*),Bash(go test:*),Bash(cargo test:*),Bash(cargo build:*),Bash(python3 tools/tunnel.py:*),Bash(python tools/tunnel.py:*),Bash(tools/tunnel.py:*)" \
         routed_claude --permission-mode acceptEdits
-    elif [ -n "${ITHACA_TASK_MODEL:-}" ]; then claude --model "$ITHACA_TASK_MODEL"
-    else claude; fi ;;
+    elif [ -n "${ITHACA_TASK_MODEL:-}" ]; then plain_claude --model "$ITHACA_TASK_MODEL"
+    else plain_claude; fi ;;
   local)
     if [ -n "${ITHACA_OLLAMA_URL:-}" ]; then
       until curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; do

@@ -88,6 +88,7 @@ Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's sett
 | Alt+P | project picker. Enter opens in this tab, Ctrl+O in Claude, Ctrl+L in Local AI, Ctrl+S in Sidecar |
 | Alt+← / Alt+→ | previous / next project in this tab (or click a project) |
 | Alt+/ | hide or show the shortcut bar |
+| Alt+L | show or hide Claude's checklist beside its conversation |
 | Ctrl+B then d | leave; everything keeps running |
 
 ## Getting started
