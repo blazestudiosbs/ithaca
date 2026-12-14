@@ -7,9 +7,12 @@
   ith-editor chat <folder> [--continue | --resume <session-id>]
                                    run the agent in that project folder, speaking Claude Code's JSON stream
                                    on stdin/stdout (ith-run editor). The folder must be inside the projects folder.
+  ith-editor chat --scratch [...]  the same with no project: for general questions, in the editor's own scratch
+                                   folder (~/.local/state/ithaca/editor/scratch).
 
 The editor's chat panel runs these: directly when its extension runs inside the workspace (remote editing), or
-over SSH. Nothing here changes settings, and chat only starts in a folder under the projects folder.
+over SSH. Nothing here changes settings, and chat only starts in a folder under the projects folder or in the
+scratch folder.
 """
 import json
 import os
@@ -161,10 +164,14 @@ def project_folder(arg: str) -> Path | None:
 
 def chat(args: list[str]) -> int:
     if not args:
-        return fail("chat needs a project folder")
-    folder = project_folder(args[0])
-    if folder is None:
-        return fail("That folder isn't a project in this workspace.")
+        return fail("chat needs a project folder, or --scratch")
+    if args[0] == "--scratch":
+        folder = Path.home() / ".local" / "state" / "ithaca" / "editor" / "scratch"
+        folder.mkdir(parents=True, exist_ok=True)
+    else:
+        folder = project_folder(args[0])
+        if folder is None:
+            return fail("That folder isn't a project in this workspace.")
     extra: list[str] = []
     rest = args[1:]
     if rest[:1] == ["--continue"] and len(rest) == 1:

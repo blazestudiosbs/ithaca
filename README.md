@@ -87,6 +87,7 @@ a chat panel. It asks the workspace through one command, `ith-editor`, which ans
 | `ith-editor hello` / `status` | who and where, whether local-only is on, the home model, the machine serving it and the router's last decision |
 | `ith-editor projects` | the project folders, with branch and number of uncommitted changes |
 | `ith-editor chat <folder> [--continue \| --resume <id>]` | runs the agent in that project folder without a screen (`ith-run editor`), speaking Claude Code's JSON stream on stdin/stdout |
+| `ith-editor chat --scratch` | the same with no project, for general questions: runs in `~/.local/state/ithaca/editor/scratch` |
 
 The chat agent is the Claude tab's agent: through `ith-router` on your home models when they answer, the real Claude
 otherwise, and nothing at all while local-only is on and the home models are down. It works in the project's own
