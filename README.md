@@ -77,6 +77,23 @@ The screenshots use made-up demo projects; Claude Code is on its first-run scree
 - **Phones**: under 80 columns the bars shrink to numbers and icons, and a row of buttons appears under the tabs to tap instead of Alt keys: Menu, + Project, previous/next project, Esc, Shift+Tab, and *Exit scroll* when a stray swipe has put the screen in scroll mode. Every tab, chip and button can be tapped.
 - **Themes**: holo, ocean, rose, emerald, graphite (`ith-theme pick`, or Alt+K → Change the colour theme).
 
+## The desktop editor
+
+[Ithaca's desktop editor](https://github.com/blazestudiosbs/loca-editor) (a VS Code-style app) uses the same agent in
+a chat panel. It asks the workspace through one command, `ith-editor`, which answers in JSON:
+
+| Command | Does |
+| --- | --- |
+| `ith-editor hello` / `status` | who and where, whether local-only is on, the home model, the machine serving it and the router's last decision |
+| `ith-editor projects` | the project folders, with branch and number of uncommitted changes |
+| `ith-editor chat <folder> [--continue \| --resume <id>]` | runs the agent in that project folder without a screen (`ith-run editor`), speaking Claude Code's JSON stream on stdin/stdout |
+
+The chat agent is the Claude tab's agent: through `ith-router` on your home models when they answer, the real Claude
+otherwise, and nothing at all while local-only is on and the home models are down. It works in the project's own
+folder (not a separate copy), so the files open in the editor are the ones it edits. File edits go ahead; anything
+else that Claude Code would ask about is asked in the editor's chat panel. `chat` only starts in a folder under your
+projects folder and takes no other options.
+
 ## Keys
 
 Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's settings).

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Starts an agent in the current folder.  ith-run <claude|local|task> [restore]
+# Starts an agent in the current folder.  ith-run <claude|local|task> [restore]  |  ith-run editor [claude options]
 # After a restart ("restore") it continues the last conversation in that project, or starts a new one.
 # Local AI waits for your home models when they're offline (laptop asleep), instead of failing.
 # When the agent exits, its tab chip goes away.
 group="${1:-claude}"; restore="${2:-}"
+# ith-run editor [claude options]: the desktop editor's chat panel (see the "editor" case below).
+editor_args=(); if [ "$group" = editor ]; then shift; editor_args=("$@"); restore=""; fi
 . /opt/ithaca/bin/ith-lib
 export PATH="$HOME/.local/bin:/opt/ithaca/bin:$PATH"
 proj="$(tmux display -p -t "${TMUX_PANE:-}" '#{@ith_proj}' 2>/dev/null)"
@@ -102,6 +104,24 @@ case "$group" in
         routed_claude --permission-mode acceptEdits
     elif [ -n "${ITHACA_TASK_MODEL:-}" ]; then plain_claude --model "$ITHACA_TASK_MODEL"
     else plain_claude; fi ;;
+  editor)
+    # The desktop editor's chat panel (started by ith-editor chat, in the project's own folder so the files you
+    # have open are the ones the agent edits). The same agent as the Claude tab, without a screen: it speaks
+    # Claude Code's JSON stream on stdin/stdout, and the editor answers its permission questions. The first line
+    # says which agent is answering. Local-only is respected: no home models, no agent.
+    editor_note() { printf '{"type":"ithaca","event":"%s","message":"%s"}\n' "$1" "$2"; }
+    command -v claude >/dev/null || { editor_note error "Claude Code isn't installed in the workspace yet."; exit 3; }
+    headless=(-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
+              --permission-prompt-tool stdio --permission-mode acceptEdits)
+    if local_first; then
+      editor_note agent home
+      routed_claude "${headless[@]}" "${editor_args[@]}"
+    elif local_only; then
+      editor_note error "Your home models aren't answering and local-only mode is on, so the agent wasn't started."; exit 4
+    else
+      editor_note agent claude
+      plain_claude "${headless[@]}" "${editor_args[@]}"
+    fi ;;
   local)
     if [ -n "${ITHACA_OLLAMA_URL:-}" ]; then
       until curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; do
