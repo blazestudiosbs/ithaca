@@ -38,10 +38,12 @@ if [ "$what" = tabs ]; then
   elif [ "${gstate[claude]}" = working ] || [ "${gstate[local]}" = working ]; then face="◕‿◕"; fi
   out="#[bg=$ITH_ACCENT,fg=$ITH_BG,bold] $face $([ $narrow = 1 ] || echo "$ITH_SESSION ")#[default]"
   n=0
-  for t in claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask blackhat:Blackhat; do
+  tabs=(claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask blackhat:Blackhat)
+  if ith_coding_only; then tabs=(claude:Coding); [ "$curgroup" = home ] && curgroup=claude; fi
+  for t in "${tabs[@]}"; do
     n=$((n + 1)); g="${t%%:*}"; label="${t#*:}"
     mark=""; case "$g" in claude|local) [ "${gstate[$g]}" != idle ] && mark=" $(dot "${gstate[$g]}")";; esac
-    [ $narrow = 1 ] && label=""
+    [ $narrow = 1 ] && ! ith_coding_only && label=""
     if [ "$g" = "$curgroup" ]; then style="#[bg=$ITH_SEL,fg=$ITH_ACCENT2,bold]"; else style="#[bg=$ITH_BAR,fg=$ITH_MUTED,nobold]"; fi
     out+="#[range=user|tab:$g]$style #[fg=$ITH_DIM]$n$style${label:+ $label}$mark$style #[norange]#[bg=$ITH_BAR,fg=$ITH_LINE]│"
   done
@@ -68,6 +70,10 @@ if [ "$what" = tabs ]; then
           /opt/ithaca/bin/ith-usage bar --tmux 2>/dev/null)"
     [ -n "$rl" ] && right+="$rl "
   fi
+  if [ $narrow = 1 ] && ith_coding_only; then   # a phone: the project and whether the model answers
+    [ -n "$curproj" ] && right+="#[fg=$ITH_MUTED]${curproj:0:14} "
+    case "$(ith_models_state)" in up) right+="#[fg=$ITH_GREEN]● " ;; none) ;; *) right+="#[fg=$ITH_DIM]○ " ;; esac
+  fi
   right+="#[fg=$ITH_TEXT]$(date '+%-I:%M %p') "
   printf '%s#[align=right]%s' "$out" "$right"
   exit 0
@@ -85,7 +91,8 @@ if [ "$what" = buttons ]; then
       if [ "$curgroup" = claude ]; then out+="$(btn send:Escape "$ITH_ACCENT2" "Esc")$(btn send:BTab "$ITH_ACCENT2" "⇧Tab")"
       else out+="$(btn send:Tab "$ITH_ACCENT2" "Plan/Build")$(btn send:Escape "$ITH_ACCENT2" "Esc")"; fi ;;
     ask|blackhat) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn type:/new "$ITH_ACCENT2" "New chat")" ;;
-    *)   out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn tab:ask "$ITH_ACCENT2" "Ask")" ;;
+    home) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")" ;;
+    *)   out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")"; ith_tab_on ask && out+="$(btn tab:ask "$ITH_ACCENT2" "Ask")" ;;
   esac
   printf '%s' "$out"
   exit 0
@@ -108,6 +115,7 @@ case "$curgroup" in
     done < <(printf '%s\n' "${rows[@]}" | sort -t'|' -k3)
     [ $any = 0 ] && out+="#[fg=$ITH_DIM]No projects open here yet. "
     out+="#[range=user|pick:$curgroup]#[fg=$ITH_CYAN] + project$([ $narrow = 1 ] || echo '  Alt+P') #[norange]" ;;
+  home)    out+="#[fg=$ITH_DIM]No project open yet. #[range=user|pick:claude]#[fg=$ITH_CYAN]+ project  Alt+P#[norange]#[fg=$ITH_DIM] opens one in Coding." ;;
   sidecar) out+="#[fg=$ITH_DIM]Sidecar: diffs, files and sessions for the project you're working on. Alt+P → Ctrl+S shows another project here." ;;
   agents)  out+="#[fg=$ITH_DIM]abtop: every agent with its tokens, context and processes. Enter jumps to one." ;;
   ask)     out+="#[fg=$ITH_DIM]Ask anything, free on your home models. /claude <question> hands a hard one to Claude." ;;

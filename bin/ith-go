@@ -28,21 +28,26 @@ make_fixed() { # group -> window id
   case "$1" in
     agents)  id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n agents abtop) ;;
     ask)     id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n ask /opt/ithaca/bin/ith-ask) ;;
-    blackhat) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n blackhat /opt/ithaca/bin/ith-ask --blackhat) ;;
+    blackhat) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n blackhat /opt/ithaca/bin/ith-blackhat) ;;
     sidecar) id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n sidecar -c "$(ith_proj_dir "$(cat "$ITH_STATE/last_project" 2>/dev/null)")" sidecar) ;;
     *)       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n shell -e ITH_GREET=1) ;;
   esac
   mark "$id" "$1"; echo "$id"
 }
 
+off_tab() { tmux display-message -d 4000 "Only the Coding tab is on here (ITHACA_TABS=coding)."; exit 0; }
+
 case "${1:-}" in
   tab)
     group="${2:-shell}"; client="${3:-}"
+    ith_coding_only && [ "$group" = home ] && group=claude
+    ith_tab_on "$group" || off_tab
     case "$group" in
       claude|local)
         last="$(tmux show -qv -t "=$ITH_SESSION" "@ith_last_$group")"
         if [ -n "$last" ] && tmux list-windows -t "=$ITH_SESSION" -F '#{window_id}' | grep -qx "$last"; then tmux select-window -t "$last"
         elif id="$(find_window "$group")" && [ -n "$id" ]; then tmux select-window -t "$id"
+        elif ith_coding_only && id="$(find_window home)" && [ -n "$id" ]; then tmux select-window -t "$id"
         else picker "$group" "$client"; fi ;;
       *)
         id="$(find_window "$group")"; [ -n "$id" ] || id="$(make_fixed "$group")"
@@ -58,6 +63,7 @@ case "${1:-}" in
   open)
     group="${2:-claude}"; proj="${3:-}"; restore="${4:-}"
     [ -n "$proj" ] && [ -d "$ITH_PROJECTS/$proj" ] || { tmux display-message "No project called '$proj'"; exit 1; }
+    ith_tab_on "$group" || off_tab
     echo "$proj" > "$ITH_STATE/last_project"
     if [ "$group" = sidecar ]; then
       id="$(find_window sidecar)"; [ -n "$id" ] || id="$(make_fixed sidecar)"
@@ -68,7 +74,7 @@ case "${1:-}" in
     if [ -z "$id" ]; then
       dir="$(ith_worktree "$proj" "$group")"    # its own copy of the project, on branch ithaca/<agent>
       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n "$proj" -c "$dir" \
-           "/opt/ithaca/bin/ith-run $group $restore")
+           "${ITHACA_RUN_CMD:-/opt/ithaca/bin/ith-run} $group $restore")
       mark "$id" "$group" "$proj"; tmux set -w -t "$id" @ith_dir "$dir"
       "$0" save
     fi
@@ -84,6 +90,8 @@ case "${1:-}" in
     tmux select-window -t "${ids[$n]}" ;;
 
   click)
+    # the pane the buttons type into: the window's own program, never the checklist pane beside it
+    agent_pane() { tmux list-panes -t "=$ITH_SESSION:" -F '#{pane_id}|#{@ith_checklist}' | awk -F'|' '$2=="" {print $1; exit}'; }
     range="${2:-}"; client="${3:-}"
     case "$range" in
       tab:*)  "$0" tab "${range#tab:}" "$client" ;;
@@ -94,8 +102,8 @@ case "${1:-}" in
       act:prev) "$0" cycle -1 ;;
       act:next) "$0" cycle 1 ;;
       act:scrollexit) [ "$(tmux display -p -t "=$ITH_SESSION:" '#{pane_in_mode}')" = 1 ] && tmux send-keys -t "=$ITH_SESSION:" -X cancel ;;
-      send:*) tmux send-keys -t "=$ITH_SESSION:" "${range#send:}" ;;
-      type:*) tmux send-keys -t "=$ITH_SESSION:" -l "${range#type:}"; tmux send-keys -t "=$ITH_SESSION:" Enter ;;
+      send:*) tmux send-keys -t "$(agent_pane)" "${range#send:}" ;;
+      type:*) t="$(agent_pane)"; tmux send-keys -t "$t" -l "${range#type:}"; tmux send-keys -t "$t" Enter ;;
     esac ;;
 
   remember)

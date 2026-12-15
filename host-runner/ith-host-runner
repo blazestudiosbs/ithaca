@@ -25,6 +25,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Builds here leave out the build-provenance record: it carries the build time, so an unchanged image got a new
+# ID every time, Compose kept the running container on the old one, and Docker's containerd image store then forgot
+# that image. Unchanged now means the same ID.
+os.environ.setdefault("BUILDX_NO_DEFAULT_ATTESTATIONS", "1")
 ROOT = Path(os.environ.get("ITHACA_HOST_DIR", "")).expanduser()
 REQUESTS = ROOT / "requests"
 RESULTS = ROOT / "results"

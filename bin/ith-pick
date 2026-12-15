@@ -7,6 +7,7 @@ set -uo pipefail
 . /opt/ithaca/bin/ith-lib
 ith_load_theme
 default="${1:-claude}"; case "$default" in claude|local) ;; *) default=claude ;; esac
+ith_coding_only && default=claude
 
 declare -A running
 while IFS='|' read -r _ group proj _ _; do
@@ -31,8 +32,10 @@ list() {
   done | sort -rn | cut -f2-
 }
 
+header="Enter: open in $([ "$default" = local ] && echo 'Local AI' || echo Claude) · Ctrl+O: Claude · Ctrl+L: Local AI · Ctrl+S: Sidecar · Esc: close"
+ith_coding_only && header="Enter: open in Coding · Esc: close"
 out="$(list | fzf --ansi --delimiter='\t' --with-nth=2 --no-sort --reverse --border=none \
-  --header="Enter: open in $([ "$default" = local ] && echo 'Local AI' || echo Claude) · Ctrl+O: Claude · Ctrl+L: Local AI · Ctrl+S: Sidecar · Esc: close" \
+  --header="$header" \
   --prompt='project › ' --expect=ctrl-l,ctrl-o,ctrl-s \
   --color="bg:$ITH_BG,bg+:$ITH_SEL,fg:$ITH_TEXT,fg+:$ITH_ACCENT2,hl:$ITH_CYAN,hl+:$ITH_CYAN,header:$ITH_DIM,prompt:$ITH_ACCENT2,pointer:$ITH_ACCENT,info:$ITH_DIM,border:$ITH_LINE")" || exit 0
 key="$(head -1 <<<"$out")"; proj="$(sed -n 2p <<<"$out" | cut -f1)"
@@ -40,4 +43,5 @@ key="$(head -1 <<<"$out")"; proj="$(sed -n 2p <<<"$out" | cut -f1)"
 case "$key" in
   ctrl-l) target=local ;; ctrl-o) target=claude ;; ctrl-s) target=sidecar ;; *) target="$default" ;;
 esac
+ith_coding_only && target=claude
 exec /opt/ithaca/bin/ith-go open "$target" "$proj"

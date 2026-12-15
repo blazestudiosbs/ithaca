@@ -4,6 +4,26 @@
 set -uo pipefail
 . /opt/ithaca/bin/ith-lib
 tmux has-session -t "=$ITH_SESSION" 2>/dev/null && exit 0
+if ith_coding_only; then
+  # One tab: a home window to pick a project from, then the projects that were open in Coding before the restart.
+  # Local-only is on: nothing is handed to Claude (ith-local-only off undoes it until the next start).
+  touch "$ITH_CONF/local-only"
+  tmux new-session -d -s "$ITH_SESSION" -n coding -x "${COLUMNS:-160}" -y "${LINES:-48}" /opt/ithaca/bin/ith-home
+  # tmux's own new-window and split keys would open a shell: off too, unless ITHACA_SHELL=on.
+  if [ "${ITHACA_SHELL:-off}" != on ]; then
+    for k in c '"' % '|' -; do tmux unbind-key "$k" 2>/dev/null; done
+  fi
+  tmux set -w -t "=$ITH_SESSION:coding" @ith_group home
+  if [ -f "$ITH_STATE/layout" ]; then
+    while read -r group proj; do
+      [ "$group" = claude ] && [ -d "$ITH_PROJECTS/$proj" ] && /opt/ithaca/bin/ith-go open claude "$proj" restore
+    done < "$ITH_STATE/layout"
+  fi
+  rm -f "$ITH_STATE"/claude__*.state
+  first="$(ith_windows | awk -F'|' '$2=="claude" {print $1; exit}')"
+  tmux select-window -t "${first:-=$ITH_SESSION:coding}"
+  exit 0
+fi
 tmux new-session -d -s "$ITH_SESSION" -n shell -e ITH_GREET=1 -x "${COLUMNS:-160}" -y "${LINES:-48}"
 tmux set -w -t "=$ITH_SESSION:shell" @ith_group shell
 id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n agents abtop); tmux set -w -t "$id" @ith_group agents

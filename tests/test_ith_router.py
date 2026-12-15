@@ -36,6 +36,10 @@ def ask(text):
                                         {"type": "text", "text": text}]}
 
 
+def image(size=300_000):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR" + "A" * size}}
+
+
 def body(messages, model="local-main", tools=(H, "Bash")):
     return {"model": model, "max_tokens": 32000, "messages": messages, "tools": [{"name": t} for t in tools]}
 
@@ -278,3 +282,187 @@ class ModelRules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Images(unittest.TestCase):
+    def test_an_image_counts_as_a_fixed_cost_not_its_characters(self):
+        plain = router.estimate_tokens(body([ask("look")]))
+        shot = router.estimate_tokens(body([{"role": "user", "content": [image(), {"type": "text", "text": "look"}]}]))
+        self.assertLess(shot - plain, router.IMAGE_TOKENS + 50)
+        self.assertGreater(shot - plain, router.IMAGE_TOKENS - 50)
+
+    def test_old_images_are_left_out_first_when_trimming(self):
+        messages = [{"role": "user", "content": [image(), {"type": "text", "text": "first"}]}]
+        for i in range(6):
+            messages += [use(i), result(i, text="y" * 400)]
+        messages += [ask("again"), use(9), result(9)]
+        convo = body(messages)
+        router.trim(convo, router.estimate_tokens(convo) - router.IMAGE_TOKENS + 10)
+        first = convo["messages"][0]["content"]
+        self.assertEqual(first[0], {"type": "text", "text": router.IMAGE_TRIMMED})
+        self.assertEqual(first[1]["text"], "first")
+
+
+class LlamaServer(unittest.TestCase):
+    """With ITHACA_MODEL_URL, the router sends home-model requests to a llama-server, with its key."""
+
+    def setUp(self):
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.seen = []
+        seen = self.seen
+        self.ctl = ctl = {"ratio": None, "ctx_fail": False}
+        self.fake_props = props = {"n_ctx": 32768, "vision": False}
+
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, status, data):
+                raw = json.dumps(data, separators=(",", ":")).encode()   # compact, as llama-server writes it
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def authorized(self):
+                return self.headers.get("authorization") == "Bearer sekrit"
+
+            def do_GET(self):
+                if not self.authorized():
+                    return self.reply(401, {"error": "no"})
+                answers = {"/health": {"status": "ok"}, "/v1/models": {"data": [{"id": "qwen4-test"}]},
+                           "/props": {"default_generation_settings": {"n_ctx": props["n_ctx"]},
+                                      "modalities": {"vision": props["vision"], "audio": False}}}
+                self.reply(200, answers.get(self.path, {}))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+                if self.path == "/v1/messages/count_tokens":   # a tokenizer that counts more than the estimate
+                    if ctl["ratio"] is None:
+                        return self.reply(404, {"error": "no"})
+                    size = sum(len(json.dumps(body.get(k, ""))) for k in ("system", "messages", "tools"))
+                    return self.reply(200, {"input_tokens": int(size / 4 * ctl["ratio"])})
+                seen.append({"auth": self.headers.get("authorization"), "body": body})
+                if not self.authorized():
+                    return self.reply(401, {"error": "no"})
+                if ctl["ctx_fail"]:
+                    return self.reply(500, {"error": {"code": 500, "message": "Context size has been exceeded.",
+                                                      "type": "server_error"}})
+                self.reply(200, {"id": "m", "type": "message", "role": "assistant", "model": body["model"],
+                                 "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {}})
+
+        self.fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=self.fake.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        key = os.path.join(self.tmp.name, "model_key")
+        Path(key).write_text("sekrit\n")
+        env = {"ITHACA_MODEL_URL": f"http://127.0.0.1:{self.fake.server_port}", "ITHACA_MODEL_KEY_FILE": key,
+               "ITHACA_OLLAMA_URL": "http://127.0.0.1:9", "ITHACA_MODEL_RULES": "/nonexistent"}
+        with patch.dict(os.environ, env):
+            for name in ("ITHACA_MAIN_MODEL", "ITHACA_SMALL_MODEL", "ITHACA_LOCAL_CONTEXT"):
+                os.environ.pop(name, None)
+            self.r = load("ith-router")
+        self.r.LOCAL_ONLY_FILE = os.path.join(self.tmp.name, "local-only")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.r.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.fake.shutdown()
+        self.tmp.cleanup()
+
+    def send(self, model, messages=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        conn.request("POST", "/v1/messages", json.dumps(body(messages or [ask("fix the bug")], model=model)),
+                     {"content-type": "application/json"})
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        return response.status, data
+
+    def test_requests_go_to_the_llama_server_with_its_key_and_its_model(self):
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual((self.r.MAIN, self.r.SMALL, self.r.CONTEXT), ("qwen4-test", "qwen4-test", 32768))
+        status, data = self.send("local-main")
+        self.assertEqual(status, 200, data)
+        self.assertIn(b'"model":"local-main"', data)   # Claude Code sees the name it asked for
+        main = self.seen[-1]
+        self.assertEqual((main["auth"], main["body"]["model"]), ("Bearer sekrit", "qwen4-test"))
+        self.assertNotIn("chat_template_kwargs", main["body"])            # real work keeps its thinking
+        self.send("local-small")
+        self.assertEqual(self.seen[-1]["body"]["chat_template_kwargs"], {"enable_thinking": False})
+
+    def long_conversation(self):
+        messages = [ask("fix the bug")]
+        for i in range(60):   # ~60 x 2,000 chars of tool output: well over a 32k context's budget by the real count
+            messages += [use(i), result(i, text="x" * 2000)]
+        messages.append(ask("carry on"))
+        return messages
+
+    def test_a_request_that_fits_only_by_the_estimate_is_fitted_again_by_the_real_count(self):
+        self.assertTrue(self.r.ollama_up())
+        self.ctl["ratio"] = 1.4
+        self.r.CONTEXT = 20000
+        convo = body(self.long_conversation())
+        decision = self.r.decide(convo)
+        self.assertEqual(decision["route"], "main")
+        budget = self.r.CONTEXT - self.r.MAX_OUTPUT - 1500
+        self.assertLessEqual(self.r.count_tokens(convo), budget)        # fits by the server's own count
+        self.assertGreater(self.r._scale["value"], 1.3)                 # and the estimate learned the ratio
+
+    def test_without_a_count_the_estimate_decides(self):
+        self.assertTrue(self.r.ollama_up())
+        self.r.CONTEXT = 20000
+        convo = body(self.long_conversation())
+        self.assertEqual(self.r.decide(convo)["route"], "main")
+        self.assertEqual(self.r._scale["value"], 1.0)
+
+    def test_context_exceeded_is_answered_with_an_error_claude_code_does_not_retry(self):
+        self.assertTrue(self.r.ollama_up())
+        self.ctl["ctx_fail"] = True
+        status, data = self.send("local-main")
+        self.assertEqual(status, 400, data)
+        self.assertIn(b"prompt is too long", data)
+        self.assertGreater(self.r._scale["value"], 1.0)
+
+    def test_a_new_context_on_the_server_is_learned_without_a_restart(self):
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual(self.r.CONTEXT, 32768)
+        self.fake_props["n_ctx"] = 65536
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual(self.r.CONTEXT, 32768)              # not asked again straight away
+        self.r._server["asked"] -= 301
+        self.assertTrue(self.r.ollama_up())
+        self.assertEqual(self.r.CONTEXT, 65536)
+
+    def with_screenshot(self):
+        shot = {"role": "user", "content": [image(), {"type": "text", "text": "what's wrong on this screen?"}]}
+        return [ask("fix the bug"), use(1, "Read"), {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [image()]}]}, shot]
+
+    def test_images_reach_a_server_that_can_see_them(self):
+        self.fake_props["vision"] = True
+        status, data = self.send("local-main", self.with_screenshot())
+        self.assertEqual(status, 200, data)
+        sent = json.dumps(self.seen[-1]["body"]["messages"])
+        self.assertEqual(sent.count('"type": "image"'), 2)
+        self.assertNotIn("can't see images", sent)
+
+    def test_without_vision_images_become_a_note_saying_why(self):
+        status, data = self.send("local-main", self.with_screenshot())
+        self.assertEqual(status, 200, data)
+        messages = self.seen[-1]["body"]["messages"]
+        sent = json.dumps(messages)
+        self.assertNotIn('"type": "image"', sent)
+        self.assertEqual(sent.count("can't see images"), 2)
+        self.assertEqual(messages[-1]["content"][1]["text"], "what's wrong on this screen?")
+        self.assertEqual(messages[2]["content"][0]["tool_use_id"], "t1")     # the tool result keeps its call
+
+    def test_a_wrong_key_means_the_home_model_is_down(self):
+        Path(self.r.KEY_FILE).write_text("wrong")
+        self.assertFalse(self.r.ollama_up())

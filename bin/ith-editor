@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""What the Ithaca desktop editor asks the workspace for. Every answer is JSON on stdout.
+
+  ith-editor hello                 who and where: user, projects folder, agent mode, the home model
+  ith-editor projects              the project folders, with branch and uncommitted-change count
+  ith-editor status                the router's view of the home model, and the last routing decision
+  ith-editor chat <folder> [--continue | --resume <session-id>]
+                                   run the agent in that project folder, speaking Claude Code's JSON stream
+                                   on stdin/stdout (ith-run editor). The folder must be inside the projects folder.
+
+The editor's chat panel runs these: directly when its extension runs inside the workspace (remote editing), or
+over SSH. Nothing here changes settings, and chat only starts in a folder under the projects folder.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+VERSION = 1
+ITHACA_HOME = Path(os.environ.get("ITHACA_HOME", "/opt/ithaca"))
+ENV_FILE = Path(os.environ.get("ITHACA_ENV_FILE", "/run/ithaca/env"))
+SESSION_ID = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+
+
+def load_env() -> None:
+    """SSH logins start with a clean environment: read the settings the entrypoint wrote (export NAME=value)."""
+    if not ENV_FILE.is_file():
+        return
+    try:
+        out = subprocess.run(["bash", "-c", f'. "{ENV_FILE}" >/dev/null 2>&1; env -0'], capture_output=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    for item in out.split(b"\0"):
+        name, _, value = item.decode("utf-8", "replace").partition("=")
+        if name.startswith("ITHACA_") or name == "TZ":
+            os.environ.setdefault(name, value)
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ithaca"
+
+
+def conf_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ithaca"
+
+
+def projects_dir() -> Path:
+    return Path(os.environ.get("ITHACA_PROJECTS") or Path.home() / "projects")
+
+
+def model_url() -> str:
+    return (os.environ.get("ITHACA_MODEL_URL") or os.environ.get("ITHACA_OLLAMA_URL") or "").rstrip("/")
+
+
+def router_port() -> int:
+    return int(os.environ.get("ITHACA_ROUTER_PORT") or (8767 if os.environ.get("ITHACA_MODEL_URL") else 8765))
+
+
+def router_on() -> bool:
+    return os.environ.get("ITHACA_ROUTER", "on") != "off" and bool(model_url())
+
+
+def local_only() -> bool:
+    return (conf_dir() / "local-only").exists()
+
+
+def machine() -> str:
+    """The machine serving the home model, as a host name or address (never the key or a path)."""
+    url = model_url()
+    return urlsplit(url).hostname or "" if url else ""
+
+
+def router_health() -> dict | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{router_port()}/health", timeout=3) as res:
+            data = json.loads(res.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def last_route() -> dict | None:
+    """The newest routing decision in route.jsonl (no prompt text is ever logged there)."""
+    log = state_dir() / "route.jsonl"
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 8192))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("route") and entry.get("route") != "note":
+            return {k: entry.get(k) for k in ("t", "route", "reason", "tokens") if k in entry}
+    return None
+
+
+def status() -> dict:
+    health = router_health() if router_on() else None
+    return {
+        "router": "on" if router_on() else "off",
+        "local_only": local_only(),
+        "machine": machine(),
+        "server": (health or {}).get("server") or ("llama.cpp" if os.environ.get("ITHACA_MODEL_URL") else "ollama" if model_url() else ""),
+        # Before the first request the router isn't running: fall back to the configured model name.
+        "model": (health or {}).get("main") or os.environ.get("ITHACA_MAIN_MODEL", ""),
+        "context": (health or {}).get("context"),
+        "home_models": (health or {}).get("home_models"),
+        "last_route": last_route(),
+    }
+
+
+def git(folder: Path, *args: str) -> str:
+    try:
+        out = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def projects() -> list[dict]:
+    root = projects_dir()
+    found = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return found
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        item = {"name": entry.name, "path": str(entry)}
+        if (entry / ".git").exists():
+            item["branch"] = git(entry, "branch", "--show-current")
+            item["changes"] = len([l for l in git(entry, "status", "--porcelain").splitlines() if l.strip()])
+        found.append(item)
+    return found
+
+
+def project_folder(arg: str) -> Path | None:
+    """A folder inside the projects folder (a project, or a folder within one), or None."""
+    root = projects_dir().resolve()
+    folder = Path(arg)
+    if not folder.is_absolute():
+        folder = root / folder
+    try:
+        folder = folder.resolve(strict=True)
+    except OSError:
+        return None
+    if not folder.is_dir() or folder == root or root not in folder.parents:
+        return None
+    return folder
+
+
+def chat(args: list[str]) -> int:
+    if not args:
+        return fail("chat needs a project folder")
+    folder = project_folder(args[0])
+    if folder is None:
+        return fail("That folder isn't a project in this workspace.")
+    extra: list[str] = []
+    rest = args[1:]
+    if rest[:1] == ["--continue"] and len(rest) == 1:
+        extra = ["--continue"]
+    elif rest[:1] == ["--resume"] and len(rest) == 2 and SESSION_ID.match(rest[1]):
+        extra = ["--resume", rest[1]]
+    elif rest:
+        return fail("chat takes --continue or --resume <session-id>")
+    os.chdir(folder)
+    run = str(ITHACA_HOME / "bin" / "ith-run")
+    os.execv(run, [run, "editor", *extra])
+    return 1  # not reached
+
+
+def fail(message: str) -> int:
+    print(json.dumps({"type": "ithaca", "event": "error", "message": message}), flush=True)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    load_env()
+    command = argv[0] if argv else ""
+    if command == "hello":
+        print(json.dumps({"ithaca_editor": VERSION, "user": os.environ.get("USER") or Path.home().name,
+                          "projects": str(projects_dir()), **status()}))
+        return 0
+    if command == "projects":
+        print(json.dumps({"projects": projects()}))
+        return 0
+    if command == "status":
+        print(json.dumps(status()))
+        return 0
+    if command == "chat":
+        return chat(argv[1:])
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
