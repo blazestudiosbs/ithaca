@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+import unittest.mock
 from unittest.mock import patch
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
@@ -174,6 +175,21 @@ class LocalOnly(unittest.TestCase):
         decision = router.decide(body([ask("add a test")]))
         self.assertEqual(decision["route"], "none")
         self.assertIn("local-only", decision["message"])
+
+    def test_paused_for_training_says_so(self):
+        self.up.stop()
+        patch.object(router, "ollama_up", return_value=False).start()
+        patch.object(router, "LLAMA", "http://100.64.0.5:8781").start()
+        feed = {"details": {"model_servers_paused": [
+            {"host": "100.64.0.9", "why": "model check", "until_local": "7:00 AM"},
+            {"host": "100.64.0.5", "why": "training", "until_local": "6:01 AM"}]}}
+        done = unittest.mock.Mock(stdout=json.dumps(feed))
+        with patch.object(router.subprocess, "run", return_value=done):
+            decision = router.decide(body([ask("add a test")]))
+        self.assertEqual(decision["route"], "none")
+        self.assertIn("paused for training until about 6:01 AM", decision["message"])
+        with patch.object(router.subprocess, "run", side_effect=OSError("no feed")):   # no feed: the plain note
+            self.assertIn("aren't answering", router.decide(body([ask("add a test")]))["message"])
 
     def test_too_long_asks_for_compact(self):
         decision = router.decide(body([ask("y" * 400000)]))
