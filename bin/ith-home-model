@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Which home model server new Claude windows use.   ith-home-model [status | use URL PORT | reset]
+# Each model server has its own router port (8767 the first Mac, 8768 the second, as Command Center's coding tasks
+# use them), so pick the pair together. Kept in ~/.config/ithaca/home-model; reset goes back to ITHACA_MODEL_URL.
+# Open windows keep the router they started with (reopen them); coding-task windows carry their own machine.
+. /opt/ithaca/bin/ith-lib
+file="$ITH_CONF/home-model"
+case "${1:-status}" in
+  status)
+    if [ -s "$file" ]; then read -r u p < "$file"; echo "New Claude windows use $u (router port $p)."
+    else echo "New Claude windows use ${ITHACA_MODEL_URL:-${ITHACA_OLLAMA_URL:-no home model}} (Ithaca's setting)."; fi ;;
+  use)
+    url="${2%/}" port="${3:-}"
+    case "$url" in http://*|https://*) ;; *) echo "usage: ith-home-model use http(s)://host:port PORT" >&2; exit 2 ;; esac
+    case "$url" in *[[:space:]\'\"\;\&\|\`\$]*) echo "That URL has characters it can't have." >&2; exit 2 ;; esac
+    case "$port" in ''|*[!0-9]*) echo "usage: ith-home-model use http(s)://host:port PORT" >&2; exit 2 ;; esac
+    if ! ITHACA_MODEL_URL="$url" ith_home_model_up; then echo "$url isn't answering; nothing changed." >&2; exit 1; fi
+    printf '%s %s\n' "$url" "$port" > "$file.tmp" && mv "$file.tmp" "$file"
+    echo "New Claude windows use $url (router port $port). Windows already open keep theirs until reopened." ;;
+  reset) rm -f "$file"; echo "New Claude windows use Ithaca's setting again (${ITHACA_MODEL_URL:-${ITHACA_OLLAMA_URL:-none}})." ;;
+  *) echo "usage: ith-home-model [status | use URL PORT | reset]" >&2; exit 2 ;;
+esac

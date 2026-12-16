@@ -17,3 +17,7 @@ You are running on a small model on the owner's own GPU, so work carefully and i
   files and run `python3 -m unittest discover -s tests`. A change to Ithaca is live only after the person brings
   it in (Alt+K → "Bring this agent's work into the project") and rebuilds (Alt+K → "Rebuild Ithaca"); say that.
 - Never say something is ready, live or working unless you ran it and saw it work. Say exactly what you checked.
+- Never stop, kill or restart `ith-router` yourself (no kill, pkill or killall on it, and don't start a second one):
+  this window reaches its model through it, so stopping it cuts you off mid-job, and every other window with you.
+  Use `ith-router-restart [--model-url URL]` to restart it or point it at another model server, and
+  `ith-home-model use URL PORT` to change which server new windows use (8767 the first Mac, 8768 the second).

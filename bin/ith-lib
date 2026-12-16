@@ -13,6 +13,16 @@ ITH_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ithaca"
 ITH_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ithaca"
 ITH_PROJECTS="${ITHACA_PROJECTS:-$HOME/projects}"
 mkdir -p "$ITH_STATE" "$ITH_CONF" 2>/dev/null || true
+# The owner's default home model for new Claude windows (ith-home-model): its server and its router port. Coding-task
+# windows carry their own machine (ITHACA_ROUTER_PORT from ith-answer) and are left alone.
+if [ -z "${ITHACA_ROUTER_PORT:-}" ] && [ -s "$ITH_CONF/home-model" ]; then
+  read -r _ith_url _ith_port < "$ITH_CONF/home-model"
+  case "$_ith_url" in
+    http://*|https://*) case "$_ith_port" in ''|*[!0-9]*) ;; *)
+      ITHACA_MODEL_URL="$_ith_url"; ITHACA_ROUTER_PORT="$_ith_port"; export ITHACA_MODEL_URL ITHACA_ROUTER_PORT ;; esac ;;
+  esac
+  unset _ith_url _ith_port
+fi
 
 # The theme: the one you picked (Alt+K → Change the colour theme), else your dashboard's from the status feed
 # (mapped to the nearest of Ithaca's themes), else ITHACA_THEME.
