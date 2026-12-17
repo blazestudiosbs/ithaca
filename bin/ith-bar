@@ -14,7 +14,7 @@ ith_load_theme
 what="${1:-tabs}"; width="${2:-120}"; cur="${3:-}"; path="${4:-}"
 narrow=0; [ "${width:-120}" -lt 80 ] 2>/dev/null && narrow=1
 
-declare -A gstate=([claude]=idle [local]=idle)
+declare -A gstate=([agent]=idle [local]=idle)
 curgroup=shell; curproj=""; curdir=""
 rank() { case "$1" in waiting) echo 2;; working) echo 1;; *) echo 0;; esac; }
 rows=()
@@ -23,7 +23,7 @@ while IFS='|' read -r id group proj activity _name dir; do
   rows+=("$id|$group|$proj|$activity|$dir")
   [ "$id" = "$cur" ] && { curgroup="${group:-shell}"; curproj="$proj"; curdir="$dir"; }
   case "$group" in
-    claude|local)
+    agent|local)
       s="$(ith_state "$group" "$proj" "$activity")"
       [ "$(rank "$s")" -gt "$(rank "${gstate[$group]}")" ] && gstate[$group]="$s" ;;
   esac
@@ -34,15 +34,15 @@ dot() { case "$1" in waiting) printf '#[fg=%s]◐' "$ITH_AMBER";; working) print
 if [ "$what" = tabs ]; then
   # The robot's face sums up every agent: one waiting for you beats one working beats all resting.
   face="–‿–"
-  if [ "${gstate[claude]}" = waiting ] || [ "${gstate[local]}" = waiting ]; then face="◕?◕"
-  elif [ "${gstate[claude]}" = working ] || [ "${gstate[local]}" = working ]; then face="◕‿◕"; fi
+  if [ "${gstate[agent]}" = waiting ] || [ "${gstate[local]}" = waiting ]; then face="◕?◕"
+  elif [ "${gstate[agent]}" = working ] || [ "${gstate[local]}" = working ]; then face="◕‿◕"; fi
   out="#[bg=$ITH_ACCENT,fg=$ITH_BG,bold] $face $([ $narrow = 1 ] || echo "$ITH_SESSION ")#[default]"
   n=0
-  tabs=(claude:Claude local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask blackhat:Blackhat)
-  if ith_coding_only; then tabs=(claude:Coding); [ "$curgroup" = home ] && curgroup=claude; fi
+  tabs=(agent:Coding local:"Local AI" sidecar:Sidecar agents:Agents shell:Shell ask:Ask blackhat:Blackhat)
+  if ith_coding_only; then tabs=(agent:Coding); [ "$curgroup" = home ] && curgroup=agent; fi
   for t in "${tabs[@]}"; do
     n=$((n + 1)); g="${t%%:*}"; label="${t#*:}"
-    mark=""; case "$g" in claude|local) [ "${gstate[$g]}" != idle ] && mark=" $(dot "${gstate[$g]}")";; esac
+    mark=""; case "$g" in agent|local) [ "${gstate[$g]}" != idle ] && mark=" $(dot "${gstate[$g]}")";; esac
     [ $narrow = 1 ] && ! ith_coding_only && label=""
     if [ "$g" = "$curgroup" ]; then style="#[bg=$ITH_SEL,fg=$ITH_ACCENT2,bold]"; else style="#[bg=$ITH_BAR,fg=$ITH_MUTED,nobold]"; fi
     out+="#[range=user|tab:$g]$style #[fg=$ITH_DIM]$n$style${label:+ $label}$mark$style #[norange]#[bg=$ITH_BAR,fg=$ITH_LINE]│"
@@ -56,7 +56,7 @@ if [ "$what" = tabs ]; then
     right+="#[fg=$ITH_MUTED]$name "
     [ -n "$br" ] && right+="#[fg=$ITH_CYAN] $br "
     case "$curgroup" in
-      claude|local)
+      agent|local)
         s="$(ith_state "$curgroup" "$curproj" "$(tmux display -p -t "$cur" '#{window_activity}' 2>/dev/null)")"
         case "$s" in waiting) right+="#[fg=$ITH_AMBER]◐ waiting for you ";; working) right+="#[fg=$ITH_GREEN]● working ";; *) right+="#[fg=$ITH_DIM]○ idle ";; esac ;;
     esac
@@ -65,10 +65,6 @@ if [ "$what" = tabs ]; then
       none) ;;
       *) right+="#[fg=$ITH_DIM]${ITHACA_MODELS_LABEL:-models} ○ " ;;
     esac
-    # Claude's limits as one layered bar (5-hour, weekly, monthly when budgeted), from ith-usage.
-    rl="$(ITH_CYAN=$ITH_CYAN ITH_ACCENT=$ITH_ACCENT ITH_PINK=$ITH_PINK ITH_DIM=$ITH_DIM ITH_RED=$ITH_RED \
-          /opt/ithaca/bin/ith-usage bar --tmux 2>/dev/null)"
-    [ -n "$rl" ] && right+="$rl "
   fi
   if [ $narrow = 1 ] && ith_coding_only; then   # a phone: the project and whether the model answers
     [ -n "$curproj" ] && right+="#[fg=$ITH_MUTED]${curproj:0:14} "
@@ -86,13 +82,12 @@ if [ "$what" = buttons ]; then
   [ "$inmode" = 1 ] && out+="$(btn act:scrollexit "$ITH_AMBER" "✕ Exit scroll")"
   out+="$(btn act:menu "$ITH_CYAN" "☰ Menu")"
   case "$curgroup" in
-    claude|local)
+    agent|local)
       out+="$(btn "pick:$curgroup" "$ITH_CYAN" "+ Project")$(btn act:prev "$ITH_DIM" "◀")$(btn act:next "$ITH_DIM" "▶")"
-      if [ "$curgroup" = claude ]; then out+="$(btn send:Escape "$ITH_ACCENT2" "Esc")$(btn send:BTab "$ITH_ACCENT2" "⇧Tab")"
-      else out+="$(btn send:Tab "$ITH_ACCENT2" "Plan/Build")$(btn send:Escape "$ITH_ACCENT2" "Esc")"; fi ;;
-    ask|blackhat) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")$(btn type:/new "$ITH_ACCENT2" "New chat")" ;;
-    home) out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")" ;;
-    *)   out+="$(btn "pick:claude" "$ITH_CYAN" "+ Project")"; ith_tab_on ask && out+="$(btn tab:ask "$ITH_ACCENT2" "Ask")" ;;
+      out+="$(btn send:Tab "$ITH_ACCENT2" "Plan/Build")$(btn send:Escape "$ITH_ACCENT2" "Esc")" ;;
+    ask|blackhat) out+="$(btn "pick:agent" "$ITH_CYAN" "+ Project")$(btn type:/new "$ITH_ACCENT2" "New chat")" ;;
+    home) out+="$(btn "pick:agent" "$ITH_CYAN" "+ Project")" ;;
+    *)   out+="$(btn "pick:agent" "$ITH_CYAN" "+ Project")"; ith_tab_on ask && out+="$(btn tab:ask "$ITH_ACCENT2" "Ask")" ;;
   esac
   printf '%s' "$out"
   exit 0
@@ -101,7 +96,7 @@ fi
 # chips
 out="#[bg=$ITH_BG] "
 case "$curgroup" in
-  claude|local)
+  agent|local)
     any=0
     while IFS='|' read -r id group proj activity dir; do
       [ "$group" = "$curgroup" ] || continue
@@ -115,11 +110,11 @@ case "$curgroup" in
     done < <(printf '%s\n' "${rows[@]}" | sort -t'|' -k3)
     [ $any = 0 ] && out+="#[fg=$ITH_DIM]No projects open here yet. "
     out+="#[range=user|pick:$curgroup]#[fg=$ITH_CYAN] + project$([ $narrow = 1 ] || echo '  Alt+P') #[norange]" ;;
-  home)    out+="#[fg=$ITH_DIM]No project open yet. #[range=user|pick:claude]#[fg=$ITH_CYAN]+ project  Alt+P#[norange]#[fg=$ITH_DIM] opens one in Coding." ;;
+  home)    out+="#[fg=$ITH_DIM]No project open yet. #[range=user|pick:agent]#[fg=$ITH_CYAN]+ project  Alt+P#[norange]#[fg=$ITH_DIM] opens one in Coding." ;;
   sidecar) out+="#[fg=$ITH_DIM]Sidecar: diffs, files and sessions for the project you're working on. Alt+P → Ctrl+S shows another project here." ;;
   agents)  out+="#[fg=$ITH_DIM]abtop: every agent with its tokens, context and processes. Enter jumps to one." ;;
-  ask)     out+="#[fg=$ITH_DIM]Ask anything, free on your home models. /claude <question> hands a hard one to Claude." ;;
-  blackhat) out+="#[fg=$ITH_DIM]Blackhat: an uncensored model on your home machines. Private: nothing goes to Claude or the cloud. /pull gets one." ;;
+  ask)     out+="#[fg=$ITH_DIM]Ask anything, free on your home models." ;;
+  blackhat) out+="#[fg=$ITH_DIM]Blackhat: an uncensored model on your home machines. Private: nothing leaves your machines. /pull gets one." ;;
   *)       out+="#[fg=$ITH_DIM]Your shell. Alt+P opens a project in an agent; Alt+K does anything else." ;;
 esac
 printf '%s' "$out"

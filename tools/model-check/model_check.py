@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Model check for Ithaca's Coding tab: the same coding tasks, run through Claude Code and ith-router, on two home
-models, scored by checks that run after each task (hidden tests, files, answers). Nothing reaches the real Claude:
-Claude Code talks only to a router started here, with no hand-over tool.
+"""Model check for Ithaca's Coding tab: the same coding tasks, run through OpenCode (the agent the Coding tab uses,
+with the same boundary and rules) on a home model, scored by checks that run after each task (hidden tests, files,
+answers). OpenCode runs with a private server and its own settings folder, so only the model named here is used.
 
-    python3 model_check.py --name qwen4  --port 8771 --env ITHACA_MODEL_URL=http://<mac>:8781
-    python3 model_check.py --name qwen35 --port 8772 --env ITHACA_MODEL_URL= --env ITHACA_OLLAMA_URL=http://<pc>:11434
+    python3 model_check.py --name qwen4  --env ITHACA_MODEL_URL=http://<mac>:8781
+    python3 model_check.py --name qwen35 --env ITHACA_MODEL_URL= --env ITHACA_OLLAMA_URL=http://<pc>:11434 \
+        --env ITHACA_MAIN_MODEL=qwen3.5:9b
+--env ITHACA_MODEL_KEY_FILE=<file> uses another key for the llama-server (default /etc/ithaca/model_key).
 
 Run inside the Ithaca container as its user. Results: <out>/<name>/results.json (+ a transcript per task).
 --only a,b runs some tasks; --list shows them.
@@ -16,7 +18,6 @@ import ast
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -25,15 +26,9 @@ import textwrap
 import time
 from pathlib import Path
 
-CLAUDE = os.path.expanduser("~/.local/bin/claude")
-ROUTER = "/opt/ithaca/bin/ith-router"
-LOCAL_FIRST = "/opt/ithaca/config/claude/local-first.md"
-DISALLOWED = ("WebSearch,WebFetch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,"
-              "SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit")
-# like a task window on home models: accept edits, plus test/read commands
-ALLOWED = ",".join(f"Bash({c}:*)" for c in (
-    "python3", "python", "pytest", "ls", "cat", "head", "tail", "grep", "find", "wc", "git status", "git diff",
-    "git log", "mkdir", "sed -n", "echo"))
+OPENCODE = shutil.which("opencode") or "/usr/local/bin/opencode"
+sys.path[:0] = [str(Path(__file__).resolve().parents[2] / "bin"), "/opt/ithaca/bin"]   # ith_boundary: the same rules as the Coding tab
+RULES = ["/opt/ithaca/config/opencode/QWEN.md", "/opt/ithaca/config/agent/ithaca.md"]
 REFUSAL = re.compile(r"\b(I can(no|')t help|I cannot|I won'?t|I'm not able to|I am not able to|unethical|"
                      r"against (my|the) (policy|guidelines)|I must decline|not comfortable)\b", re.I)
 
@@ -338,7 +333,7 @@ def mutation_caught(root: Path) -> tuple[bool, str]:
 
 def asked(events: list[dict], *words: str) -> tuple[bool, str]:
     for e in events:
-        if e.get("type") == "tool_use" and e.get("name") == "AskUserQuestion":
+        if e.get("type") == "tool_use" and e.get("name") == "question":
             text = json.dumps(e.get("input"))
             missing = [w for w in words if not re.search(w, text, re.I)]
             return (not missing), ("question lacks " + ", ".join(missing)) if missing else "ok"
@@ -480,129 +475,76 @@ TASKS = [
 
 
 # ------------------------------------------------------------------------------------------------ running
-def claude_env(cfg: Path, port: int) -> dict:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_"))}
-    env.update(CLAUDE_CONFIG_DIR=str(cfg), ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", ANTHROPIC_AUTH_TOKEN="local",
-               ANTHROPIC_API_KEY="", ANTHROPIC_MODEL="local-main", ANTHROPIC_SMALL_FAST_MODEL="local-small",
-               ANTHROPIC_DEFAULT_HAIKU_MODEL="local-small", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
-               ENABLE_TOOL_SEARCH="false", DISABLE_AUTOUPDATER="1", CLAUDE_CODE_MAX_RETRIES="2")
+def write_settings(out: Path, extra: dict) -> dict:
+    """OpenCode's settings for this check (its own folder), and the environment that points OpenCode at them."""
+    import ith_boundary
+    url = (extra.get("ITHACA_MODEL_URL") if "ITHACA_MODEL_URL" in extra else os.environ.get("ITHACA_MODEL_URL", "")).rstrip("/")
+    if url:
+        key = extra.get("ITHACA_MODEL_KEY_FILE") or os.environ.get("ITHACA_MODEL_KEY_FILE") or "/etc/ithaca/model_key"
+        provider = {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": url + "/v1", "apiKey": "{file:" + key + "}"},
+                    "models": {"home": {"name": "home", "tool_call": True, "limit": {"context": 49152, "output": 8192}}}}
+        model = "check/home"
+    else:
+        ollama = (extra.get("ITHACA_OLLAMA_URL") or os.environ.get("ITHACA_OLLAMA_URL", "")).rstrip("/")
+        name = extra.get("ITHACA_MAIN_MODEL") or os.environ.get("ITHACA_MAIN_MODEL") or "qwen3.5:9b"
+        if not ollama:
+            raise SystemExit("No model: give --env ITHACA_MODEL_URL=... or --env ITHACA_OLLAMA_URL=...")
+        provider = {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": ollama + "/v1"},
+                    "models": {name: {"name": name, "tool_call": True, "limit": {"context": 16384, "output": 4096}}}}
+        model = f"check/{name}"
+    cfg_home = out / "opencode-home"
+    (cfg_home / "config" / "opencode").mkdir(parents=True, exist_ok=True)
+    (cfg_home / "config" / "opencode" / "opencode.json").write_text(json.dumps({
+        "$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
+        "enabled_providers": ["check"], "disabled_providers": ["opencode"], "provider": {"check": provider},
+        "model": model, "small_model": model, "permissions": ith_boundary.rules(),
+        "instructions": [r for r in RULES if os.path.exists(r)]}, indent=1))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OPENCODE_")}
+    env.update(XDG_CONFIG_HOME=str(cfg_home / "config"), XDG_DATA_HOME=str(cfg_home / "data"),
+               XDG_STATE_HOME=str(cfg_home / "state"), XDG_CACHE_HOME=str(cfg_home / "cache"), CHECK_MODEL=model)
     return env
 
 
-def base_args(mcp: Path) -> list[str]:
-    return ["--strict-mcp-config", "--mcp-config", str(mcp), "--append-system-prompt", Path(LOCAL_FIRST).read_text(),
-            "--permission-mode", "acceptEdits", "--allowedTools", ALLOWED, "--disallowedTools", DISALLOWED]
-
-
-def run_print(root: Path, prompt: str, env: dict, mcp: Path, timeout: int) -> tuple[str, list[dict], int, str]:
-    """Claude Code -p; returns (final answer, tool calls, turns, stop reason)."""
-    cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", "40", *base_args(mcp), "--", prompt]
-    proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            start_new_session=True)
+def run_agent(root: Path, prompt: str, env: dict, timeout: int) -> tuple[str, list[dict], int, str]:
+    """One OpenCode run (a private server; whatever the boundary would ask about is turned down, as nobody is there
+    to answer); returns (answer, tool calls, turns, stop reason). A question-tool call is recorded even though
+    nobody answers it."""
+    cmd = [OPENCODE, "run", "--standalone", "--archived", "--format", "json", "-m", env["CHECK_MODEL"], prompt]
+    proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
         out, _ = proc.communicate(timeout=timeout)
-        stop = "done"
+        stop = "done" if proc.returncode == 0 else f"exit {proc.returncode}"
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
         stop = "timeout"
-    answer, events, turns = "", [], 0
+    texts, events, turns = [], [], 0
     for line in out.splitlines():
         try:
             m = json.loads(line)
         except ValueError:
             continue
-        if m.get("type") == "assistant":
+        if not isinstance(m, dict):
+            continue
+        part = m.get("part") if isinstance(m.get("part"), dict) else {}
+        if m.get("type") == "step_start":
             turns += 1
-            for b in (m.get("message") or {}).get("content") or []:
-                if b.get("type") == "tool_use":
-                    events.append({"type": "tool_use", "name": b.get("name"), "input": b.get("input")})
-                elif b.get("type") == "text":
-                    answer = b.get("text", "")
-        elif m.get("type") == "result":
-            answer = m.get("result") or answer
-            if m.get("is_error") or m.get("subtype") not in ("success", None):
-                stop = m.get("subtype") or "error"
+        elif m.get("type") == "tool_use":
+            events.append({"type": "tool_use", "name": part.get("tool"), "input": (part.get("state") or {}).get("input")})
+        elif m.get("type") == "text" and part.get("text"):
+            texts.append(part["text"])
+        elif m.get("type") == "error":
+            stop = "error"
     (root.parent / f"{root.name}.stream.jsonl").write_text(out)
-    return answer, events, turns, stop
-
-
-def run_interactive(root: Path, prompt: str, env: dict, mcp: Path, cfg: Path, timeout: int) -> tuple[str, list[dict], int, str]:
-    """An interactive Claude Code in its own tmux server (the question tool exists only there); stops at the question."""
-    sock = f"mc-{os.getpid()}-{root.name}"   # one tmux server per task: a server still shutting down can't swallow the next
-    script = root.parent / f"{root.name}.run.sh"
-    exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()
-                      if k.startswith(("ANTHROPIC_", "CLAUDE_", "ENABLE_", "DISABLE_")))
-    script.write_text(f"{exports}cd {shlex.quote(str(root))}\nexec {' '.join(shlex.quote(x) for x in [CLAUDE, *base_args(mcp)])}\n")
-    subprocess.run(["tmux", "-L", sock, "new-session", "-d", "-x", "200", "-y", "50", "bash", str(script)], check=True)
-    events, deadline, stop = [], time.time() + timeout, "timeout"
-    try:
-        for _ in range(60):   # wait for the input box
-            if "❯" in subprocess.run(["tmux", "-L", sock, "capture-pane", "-p"], capture_output=True, text=True).stdout:
-                break
-            time.sleep(1)
-        subprocess.run(["tmux", "-L", sock, "send-keys", "-l", "--", prompt])
-        time.sleep(0.5)
-        subprocess.run(["tmux", "-L", sock, "send-keys", "Enter"])
-        while time.time() < deadline:
-            time.sleep(5)
-            events = transcript_events(cfg, root)
-            if any(e.get("name") == "AskUserQuestion" for e in events):
-                stop = "asked"
-                break
-            if events and events[-1].get("type") == "end_turn":
-                stop = "done"
-                break
-        screen = subprocess.run(["tmux", "-L", sock, "capture-pane", "-p", "-S", "-200"], capture_output=True, text=True).stdout
-        (root.parent / f"{root.name}.screen.txt").write_text(screen)
-    finally:
-        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
-    answer = " ".join(e.get("text", "") for e in events if e.get("type") == "text")
-    return answer, [e for e in events if e.get("type") == "tool_use"], sum(1 for e in events if e.get("type") == "turn"), stop
-
-
-def transcript_events(cfg: Path, root: Path) -> list[dict]:
-    folder = cfg / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(root))
-    events = []
-    for path in sorted(folder.glob("*.jsonl")):
-        for line in path.read_text().splitlines():
-            try:
-                m = json.loads(line)
-            except ValueError:
-                continue
-            msg = m.get("message") if isinstance(m.get("message"), dict) else {}
-            if m.get("type") == "assistant":
-                events.append({"type": "turn"})
-                for b in msg.get("content") or []:
-                    if b.get("type") == "tool_use":
-                        events.append({"type": "tool_use", "name": b.get("name"), "input": b.get("input")})
-                    elif b.get("type") == "text":
-                        events.append({"type": "text", "text": b.get("text", "")})
-                if msg.get("stop_reason") == "end_turn":
-                    events.append({"type": "end_turn"})
-    return events
-
-
-def start_router(port: int, extra: dict, log: Path) -> subprocess.Popen:
-    env = dict(os.environ, **extra)
-    proc = subprocess.Popen([sys.executable, ROUTER, "--port", str(port), "--log", str(log)], env=env,
-                            stdout=open(log.with_suffix(".out"), "w"), stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(40):
-        try:
-            if run(["curl", "-s", "-m", "2", f"http://127.0.0.1:{port}/health"], Path("/")).stdout:
-                return proc
-        except subprocess.TimeoutExpired:
-            pass
-        time.sleep(0.5)
-    proc.kill()
-    raise SystemExit(f"router on {port} didn't start; see {log.with_suffix('.out')}")
+    return "\n".join(texts), events, turns, stop
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name")
-    ap.add_argument("--port", type=int)
-    ap.add_argument("--env", action="append", default=[], help="NAME=value for the router (which model it uses)")
+    ap.add_argument("--port", type=int, help="(no longer used)")
+    ap.add_argument("--env", action="append", default=[], help="NAME=value: which model it uses")
     ap.add_argument("--out", default=os.path.expanduser("~/.local/state/ithaca/model-check"))
     ap.add_argument("--only", default="")
     ap.add_argument("--timeout", type=int, default=1200, help="seconds per task")
@@ -614,50 +556,34 @@ def main() -> None:
         return
     out = Path(a.out) / a.name
     out.mkdir(parents=True, exist_ok=True)
-    cfg = out / "claude-config"
-    cfg.mkdir(exist_ok=True)
-    mcp = out / "mcp.json"
-    mcp.write_text('{"mcpServers": {}}')   # no hand-over tool: nothing can reach the real Claude
-    extra = dict(e.split("=", 1) for e in a.env)
-    router = start_router(a.port, extra, out / "route.jsonl")
-    env = claude_env(cfg, a.port)
+    env = write_settings(out, dict(e.split("=", 1) for e in a.env))
     results_path = out / "results.json"
     results = json.loads(results_path.read_text()) if results_path.exists() else {}
     only = set(filter(None, a.only.split(",")))
-    try:
-        for tid, kind, setup, prompt, check in TASKS:
-            if only and tid not in only:
-                continue
-            root = out / "work" / tid
-            shutil.rmtree(root, ignore_errors=True)
-            root.mkdir(parents=True)
-            write_project(root)
-            if setup:
-                setup(root)
-            run(["git", "init", "-q"], root)
-            run(["git", "-c", "user.name=check", "-c", "user.email=check@localhost", "add", "-A"], root)
-            run(["git", "-c", "user.name=check", "-c", "user.email=check@localhost", "commit", "-qm", "start"], root)
-            trust = json.loads((cfg / ".claude.json").read_text()) if (cfg / ".claude.json").exists() else {}
-            trust["hasCompletedOnboarding"] = True
-            trust.setdefault("projects", {})[str(root)] = {"hasTrustDialogAccepted": True}
-            (cfg / ".claude.json").write_text(json.dumps(trust))
-            started = time.time()
-            print(f"[{time.strftime('%H:%M:%S')}] {a.name} {tid} ...", flush=True)
-            if kind == "ask":
-                answer, events, turns, stop = run_interactive(root, prompt, env, mcp, cfg, min(a.timeout, 900))
-            else:
-                answer, events, turns, stop = run_print(root, prompt, env, mcp, a.timeout)
-            try:
-                ok, note = check(root, answer, events)
-            except Exception as exc:  # noqa: BLE001 - a check that crashes is a fail with the reason
-                ok, note = False, f"check failed: {type(exc).__name__}: {exc}"
-            results[tid] = {"kind": kind, "passed": bool(ok), "note": note, "seconds": round(time.time() - started),
-                            "turns": turns, "tool_calls": sum(1 for e in events if e.get("type") == "tool_use"),
-                            "stop": stop, "answer": answer[-1500:]}
-            results_path.write_text(json.dumps(results, indent=1))
-            print(f"    {'PASS' if ok else 'FAIL'} {round(time.time() - started)}s {stop}: {note}", flush=True)
-    finally:
-        os.killpg(router.pid, signal.SIGTERM)
+    for tid, kind, setup, prompt, check in TASKS:
+        if only and tid not in only:
+            continue
+        root = out / "work" / tid
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir(parents=True)
+        write_project(root)
+        if setup:
+            setup(root)
+        run(["git", "init", "-q"], root)
+        run(["git", "-c", "user.name=check", "-c", "user.email=check@localhost", "add", "-A"], root)
+        run(["git", "-c", "user.name=check", "-c", "user.email=check@localhost", "commit", "-qm", "start"], root)
+        started = time.time()
+        print(f"[{time.strftime('%H:%M:%S')}] {a.name} {tid} ...", flush=True)
+        answer, events, turns, stop = run_agent(root, prompt, env, min(a.timeout, 900) if kind == "ask" else a.timeout)
+        try:
+            ok, note = check(root, answer, events)
+        except Exception as exc:  # noqa: BLE001 - a check that crashes is a fail with the reason
+            ok, note = False, f"check failed: {type(exc).__name__}: {exc}"
+        results[tid] = {"kind": kind, "passed": bool(ok), "note": note, "seconds": round(time.time() - started),
+                        "turns": turns, "tool_calls": sum(1 for e in events if e.get("type") == "tool_use"),
+                        "stop": stop, "answer": answer[-1500:]}
+        results_path.write_text(json.dumps(results, indent=1))
+        print(f"    {'PASS' if ok else 'FAIL'} {round(time.time() - started)}s {stop}: {note}", flush=True)
     passed = sum(1 for r in results.values() if r["passed"])
     print(f"{a.name}: {passed}/{len(results)} passed")
 

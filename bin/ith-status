@@ -2,7 +2,7 @@
 # The optional status feed: a URL (ITHACA_STATUS_URL) that returns
 #   {"greeting": ["a plain line", ...], "theme": "holo", "details": {...}}
 # read with the token in /etc/ithaca/status_token. Ithaca uses it for the robot's greeting, to follow your
-# dashboard's colour theme, and for Claude's read-only home_status tool.
+# dashboard's colour theme, and for the agent's read-only home_status tool.
 #   ith-status json [--fresh]   the feed (cached for a minute)
 #   ith-status greeting         its greeting lines
 #   ith-status theme            its theme

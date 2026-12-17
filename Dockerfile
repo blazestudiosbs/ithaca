@@ -1,5 +1,5 @@
 # ithaca: a terminal workspace for coding agents.
-# Claude Code full screen, tabs across the top (Claude, Local AI, Sidecar, Agents, Shell), a shortcut bar along
+# OpenCode on your home models full screen, tabs across the top (Coding, Local AI, Sidecar, Agents, Shell), a shortcut bar along
 # the bottom, a project picker and a command palette. Reached over SSH with keys only.
 FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 
@@ -34,7 +34,7 @@ ARG ABTOP_VERSION=0.5.5
 ARG ABTOP_SHA256=ae2f264561c11751748b4a6fb254a1648d5951fb541cf6d8e074f2cf75bdedf8
 ARG OPENCODE_VERSION=2.3.0
 ARG OPENCODE_SHA256=fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b
-# GitHub CLI: Claude Code's status line uses it for the branch's pull request.
+# GitHub CLI, for your own use in the shell.
 ARG GH_VERSION=2.104.0
 ARG GH_SHA256=98cb101ad87dbbd3f6b2f2bfcbd43197ccd07643140121d8a9cfaa91eadbc24e
 RUN set -eux; cd /tmp; \

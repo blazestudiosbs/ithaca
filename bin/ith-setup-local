@@ -45,7 +45,7 @@ for m in tags:
             ctx = int(found.group(1))
     except Exception:  # noqa: BLE001
         pass
-    models[name] = {"name": name, "limit": {"context": ctx, "output": min(4096, max(1024, ctx // 4))}}
+    models[name] = {"name": name, "tool_call": True, "limit": {"context": ctx, "output": min(4096, max(1024, ctx // 4))}}
     sizes[name] = m.get("size", 0)
 if not models:
     print("Ollama has no chat models yet; nothing changed.")

@@ -13,14 +13,14 @@ done_() { printf '\n%sPress Enter to close.%s' "$DIM" "$R"; read -r _; exit "${1
 say() { printf '  %s\n' "$*"; }
 
 IFS='|' read -r group proj dir < <(tmux display -p -t "=$ITH_SESSION:" '#{@ith_group}|#{@ith_proj}|#{@ith_dir}')
-case "$group" in claude|local) ;; *) say "Switch to a Claude or Local AI tab first, then run this again."; done_ 1 ;; esac
-main="$ITH_PROJECTS/$proj"; branch="ithaca/$group"
+case "$group" in agent|local) ;; *) say "Switch to a Coding or Local AI tab first, then run this again."; done_ 1 ;; esac
+main="$ITH_PROJECTS/$proj"; branch="$(ith_branch "$dir")"
 if [ -z "$dir" ] || [ "$dir" = "$main" ]; then
   say "This agent works directly in $proj (no separate copy), so there's nothing to merge."; done_ 0
 fi
 target="$(ith_branch "$main")"
 [ -n "$target" ] || { say "${BAD}$proj isn't on a branch right now (detached HEAD), so I won't merge into it.$R"; done_ 1; }
-label="$([ "$group" = claude ] && echo Claude || echo 'Local AI')"
+label="$([ "$group" = agent ] && echo Coding || echo 'Local AI')"
 printf '\n  %s%s%s · %s\n\n' "$(c "$ITH_ACCENT2")" "$label in $proj" "$R" "$DIM$branch → $target$R"
 
 case "${1:-in}" in

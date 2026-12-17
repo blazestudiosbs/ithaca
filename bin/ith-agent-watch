@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Follows every agent window's session in OpenCode's background service, every 2 seconds, and keeps
+Ithaca up to date with it:
+
+  - writes agent__<key>.state (working / waiting / idle) for the top bar, ith-answer and Command Center's board,
+    and .turn / .started when a turn begins
+  - a permission request or a question: Slack ping (ith-notify waiting) and Command Center's Hands-free (ith-voice)
+  - a turn that ends: Slack ping after ITHACA_PING_AFTER seconds, the reply read out after ITHACA_VOICE_AFTER
+  - an answered request or question: tells Command Center to close it
+
+  ith-agent-watch          run (one at a time: a second copy exits at once)
+  ith-agent-watch --once   one pass, for tests
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ith_agent  # noqa: E402
+
+PING_AFTER = int(os.environ.get("ITHACA_PING_AFTER") or 120)
+VOICE_AFTER = int(os.environ.get("ITHACA_VOICE_AFTER") or 30)
+SESSION = os.environ.get("ITHACA_SESSION") or "main"
+BIN = os.path.dirname(os.path.realpath(__file__))
+
+
+def windows() -> dict[str, dict]:
+    """key -> {pane, project, group} for every agent and task window."""
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F",
+                              "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_key}|#{@ith_checklist}"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in out.splitlines():
+        pane, group, proj, key, side = (line.split("|") + [""] * 5)[:5]
+        if group in ("agent", "task") and proj and not side:
+            found.setdefault(key or proj, {"pane": pane, "project": proj, "group": group})
+    return found
+
+
+def background(*cmd: str, data: str | None = None) -> None:
+    """Runs a helper without waiting for it (a slow Slack or Command Center never holds the watcher up)."""
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if data is not None:
+            proc.stdin.write(data.encode())
+            proc.stdin.close()
+    except OSError:
+        pass
+
+
+def voice(event: dict) -> None:
+    background(os.path.join(BIN, "ith-voice"), "event", data=json.dumps(event))
+
+
+def form_questions(form: dict) -> list[dict]:
+    """A form's fields as Command Center's question list: [{key, question, header, multi, options[{label, value,
+    description}]}]. Only fields with options can be answered by voice; a form with others is answered on screen."""
+    out = []
+    for field in (form.get("fields") or [])[:4]:
+        if not isinstance(field, dict) or field.get("hidden"):
+            continue
+        options = [{"label": str(o.get("label", ""))[:120], "value": str(o.get("value", ""))[:200],
+                    "description": str(o.get("description", ""))[:300]}
+                   for o in (field.get("options") or [])[:6] if isinstance(o, dict) and o.get("label")]
+        if field.get("type") == "boolean":
+            options = [{"label": "Yes", "value": "true", "description": ""}, {"label": "No", "value": "false", "description": ""}]
+        if not options:
+            return []
+        out.append({"key": str(field.get("key", "")), "question": str(field.get("title") or form.get("title") or "")[:300],
+                    "header": str(form.get("title") or "")[:40], "multi": field.get("type") == "multiselect",
+                    "type": str(field.get("type", "")), "options": options})
+    return out
+
+
+class Watcher:
+    def __init__(self) -> None:
+        self.seen: dict[str, dict] = {}   # key -> {state, asks: {id: fingerprint-kind}}
+
+    def tick(self) -> None:
+        try:
+            live = ith_agent.running()
+        except ith_agent.AgentError:
+            return
+        wins = windows()
+        for key in ith_agent.known_keys():
+            sid = ith_agent.session_of(key)
+            if not sid:
+                continue
+            try:
+                asks = ith_agent.permissions(sid)
+                questions = ith_agent.forms(sid)
+            except ith_agent.AgentError:
+                continue
+            state = "waiting" if asks or questions else "working" if sid in live else "idle"
+            before = self.seen.get(key, {"state": ith_agent.read_state(key, "state", "idle"), "open": {}})
+            win = wins.get(key, {})
+            project = win.get("project") or key.split("~")[0]
+            pane = win.get("pane", "")
+            now = int(time.time())
+            if state != before["state"]:
+                ith_agent.write_state(key, "state", state)
+                if state == "working" and before["state"] == "idle":
+                    ith_agent.write_state(key, "turn", str(now))
+                    ith_agent.write_state(key, "started", str(now))
+            opened = {}
+            for request in asks:
+                opened[str(request.get("id"))] = "permission"
+            for form in questions:
+                opened[str(form.get("id"))] = "question"
+            for rid, kind in opened.items():
+                if rid in before["open"]:
+                    continue
+                background(os.path.join(BIN, "ith-notify"), "waiting", "agent", project)
+                if not pane:
+                    continue
+                if kind == "permission":
+                    request = next(r for r in asks if str(r.get("id")) == rid)
+                    voice({"agent": "opencode", "pane": pane, "project": project, "kind": "permission",
+                           "question": "Allow it?", "detail": [ith_agent.describe_permission(request)],
+                           "options": [{"key": "1", "label": "Yes"}, {"key": "2", "label": "No"}], "fingerprint": rid})
+                else:
+                    form = next(f for f in questions if str(f.get("id")) == rid)
+                    qs = form_questions(form)
+                    if qs:
+                        voice({"agent": "opencode", "pane": pane, "project": project, "kind": "question",
+                               "question": qs[0]["question"], "detail": [], "options": [], "questions": qs,
+                               "fingerprint": rid})
+            for rid in before["open"]:
+                if rid not in opened and pane:
+                    voice({"agent": "opencode", "pane": pane, "project": project, "kind": "resolved", "fingerprint": rid})
+            if state != before["state"] and state == "idle" and before["state"] in ("working", "waiting"):
+                self.finished(key, sid, project, pane, now)   # after closing what it asked, so the phone hears it last
+            self.seen[key] = {"state": state, "open": opened}
+        for key in list(self.seen):
+            if key not in ith_agent.known_keys():
+                del self.seen[key]
+        subprocess.run(["bash", "-c", ". /opt/ithaca/bin/ith-lib; ith_refresh"], capture_output=True, timeout=10)
+
+    def finished(self, key: str, sid: str, project: str, pane: str, now: int) -> None:
+        started = int(ith_agent.read_state(key, "turn", "0") or 0)
+        took = now - started if started else -1
+        if took >= PING_AFTER:
+            background(os.path.join(BIN, "ith-notify"), "finished", "agent", project, str(took))
+        # Read out on your phone only turns that took a while; the "research" project's answers always.
+        if pane and (took >= VOICE_AFTER or project == "research"):
+            text = ith_agent.last_reply(sid)
+            voice({"agent": "opencode", "pane": pane, "project": project, "kind": "finished",
+                   "question": text or "The agent finished its turn.", "detail": [], "options": [],
+                   "fingerprint": f"{sid}-{now}"})
+
+
+def main(argv: list[str]) -> int:
+    watcher = Watcher()
+    if "--once" in argv:
+        watcher.tick()
+        return 0
+    os.makedirs(ith_agent.STATE_DIR, exist_ok=True)
+    lock = open(os.path.join(ith_agent.STATE_DIR, "agent-watch.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0   # already running
+    while True:
+        try:
+            watcher.tick()
+        except Exception as exc:  # noqa: BLE001 - keep following; one bad pass must not stop the bar
+            print(f"ith-agent-watch: {exc}", file=sys.stderr)
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

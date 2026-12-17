@@ -3,27 +3,24 @@
 
   ith-editor hello                 who and where: user, projects folder, agent mode, the home model
   ith-editor projects              the project folders, with branch and uncommitted-change count
-  ith-editor status                the router's view of the home model, and the last routing decision
-  ith-editor chat <folder> [--continue | --resume <session-id>]
-                                   run the agent in that project folder, speaking Claude Code's JSON stream
-                                   on stdin/stdout (ith-run editor). The folder must be inside the projects folder.
+  ith-editor status                the home model the agent uses and whether it answers
+  ith-editor chat <folder>         run the agent (OpenCode) in that project folder, speaking the Agent Client
+                                   Protocol (ACP) on stdin/stdout (ith-run editor); sessions are made, loaded and
+                                   resumed through ACP itself. The folder must be inside the projects folder.
 
 The editor's chat panel runs these: directly when its extension runs inside the workspace (remote editing), or
 over SSH. Nothing here changes settings, and chat only starts in a folder under the projects folder.
 """
 import json
 import os
-import re
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = 1
+VERSION = 2   # 2: chat speaks ACP (OpenCode), no longer Claude Code's JSON stream
 ITHACA_HOME = Path(os.environ.get("ITHACA_HOME", "/opt/ithaca"))
 ENV_FILE = Path(os.environ.get("ITHACA_ENV_FILE", "/run/ithaca/env"))
-SESSION_ID = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 
 
 def load_env() -> None:
@@ -56,65 +53,38 @@ def model_url() -> str:
     return (os.environ.get("ITHACA_MODEL_URL") or os.environ.get("ITHACA_OLLAMA_URL") or "").rstrip("/")
 
 
-def router_port() -> int:
-    return int(os.environ.get("ITHACA_ROUTER_PORT") or (8767 if os.environ.get("ITHACA_MODEL_URL") else 8765))
-
-
-def router_on() -> bool:
-    return os.environ.get("ITHACA_ROUTER", "on") != "off" and bool(model_url())
-
-
-def local_only() -> bool:
-    return (conf_dir() / "local-only").exists()
-
-
 def machine() -> str:
     """The machine serving the home model, as a host name or address (never the key or a path)."""
     url = model_url()
     return urlsplit(url).hostname or "" if url else ""
 
 
-def router_health() -> dict | None:
+def model_up() -> bool:
+    """Whether the home model answers (the same check as the tab bar's models dot)."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{router_port()}/health", timeout=3) as res:
-            data = json.loads(res.read().decode("utf-8"))
-            return data if isinstance(data, dict) else None
+        out = subprocess.run(["bash", "-c", ". /opt/ithaca/bin/ith-lib; ith_home_model_up"], capture_output=True, timeout=10)
+        return out.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def agent_model() -> str:
+    try:
+        with open(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode" / "opencode.json",
+                  encoding="utf-8") as fh:
+            return str(json.load(fh).get("model", ""))
     except (OSError, ValueError):
-        return None
-
-
-def last_route() -> dict | None:
-    """The newest routing decision in route.jsonl (no prompt text is ever logged there)."""
-    log = state_dir() / "route.jsonl"
-    try:
-        with open(log, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - 8192))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(entry, dict) and entry.get("route") and entry.get("route") != "note":
-            return {k: entry.get(k) for k in ("t", "route", "reason", "tokens") if k in entry}
-    return None
+        return ""
 
 
 def status() -> dict:
-    health = router_health() if router_on() else None
     return {
-        "router": "on" if router_on() else "off",
-        "local_only": local_only(),
+        "agent": "opencode",
+        "protocol": "acp",
         "machine": machine(),
-        "server": (health or {}).get("server") or ("llama.cpp" if os.environ.get("ITHACA_MODEL_URL") else "ollama" if model_url() else ""),
-        # Before the first request the router isn't running: fall back to the configured model name.
-        "model": (health or {}).get("main") or os.environ.get("ITHACA_MAIN_MODEL", ""),
-        "context": (health or {}).get("context"),
-        "home_models": (health or {}).get("home_models"),
-        "last_route": last_route(),
+        "server": "llama.cpp" if os.environ.get("ITHACA_MODEL_URL") else "ollama" if model_url() else "",
+        "model": agent_model(),
+        "model_up": model_up() if model_url() else False,
     }
 
 
@@ -165,17 +135,11 @@ def chat(args: list[str]) -> int:
     folder = project_folder(args[0])
     if folder is None:
         return fail("That folder isn't a project in this workspace.")
-    extra: list[str] = []
-    rest = args[1:]
-    if rest[:1] == ["--continue"] and len(rest) == 1:
-        extra = ["--continue"]
-    elif rest[:1] == ["--resume"] and len(rest) == 2 and SESSION_ID.match(rest[1]):
-        extra = ["--resume", rest[1]]
-    elif rest:
-        return fail("chat takes --continue or --resume <session-id>")
+    if args[1:]:
+        return fail("chat takes only a folder: sessions are chosen through ACP")
     os.chdir(folder)
     run = str(ITHACA_HOME / "bin" / "ith-run")
-    os.execv(run, [run, "editor", *extra])
+    os.execv(run, [run, "editor"])
     return 1  # not reached
 
 

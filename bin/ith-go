@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Moving around the workspace.
-#   ith-go tab <claude|local|sidecar|agents|shell|ask|blackhat> [client]  show a tab (opens the picker if an agent tab is empty)
-#   ith-go open <claude|local|sidecar> <project> [restore]    open a project in a tab, or jump to it if it's there
+#   ith-go tab <agent|local|sidecar|agents|shell|ask|blackhat> [client]  show a tab (opens the picker if an agent tab is empty)
+#   ith-go open <agent|local|sidecar> <project> [restore]    open a project in a tab, or jump to it if it's there
 #   ith-go cycle <1|-1>                                       next / previous project in the current tab
 #   ith-go click <range> [client]                             a click on the top bar
 #   ith-go remember                                           note the last window of each tab (tmux hook)
 #   ith-go save                                               write the open projects, for after a restart
-#   ith-go forget <claude|local> <project>                    drop a project you closed from that list
+#   ith-go forget <agent|local> <project>                    drop a project you closed from that list
 #   ith-go stop                                               close the agent in front
 #   ith-go keys                                               hide or show the shortcut bar
 #   ith-go layout                                             phone buttons on while a phone is connected (tmux hook)
@@ -40,10 +40,10 @@ off_tab() { tmux display-message -d 4000 "Only the Coding tab is on here (ITHACA
 case "${1:-}" in
   tab)
     group="${2:-shell}"; client="${3:-}"
-    ith_coding_only && [ "$group" = home ] && group=claude
+    ith_coding_only && [ "$group" = home ] && group=agent
     ith_tab_on "$group" || off_tab
     case "$group" in
-      claude|local)
+      agent|local)
         last="$(tmux show -qv -t "=$ITH_SESSION" "@ith_last_$group")"
         if [ -n "$last" ] && tmux list-windows -t "=$ITH_SESSION" -F '#{window_id}' | grep -qx "$last"; then tmux select-window -t "$last"
         elif id="$(find_window "$group")" && [ -n "$id" ]; then tmux select-window -t "$id"
@@ -61,7 +61,7 @@ case "${1:-}" in
     esac ;;
 
   open)
-    group="${2:-claude}"; proj="${3:-}"; restore="${4:-}"
+    group="${2:-agent}"; proj="${3:-}"; restore="${4:-}"
     [ -n "$proj" ] && [ -d "$ITH_PROJECTS/$proj" ] || { tmux display-message "No project called '$proj'"; exit 1; }
     ith_tab_on "$group" || off_tab
     echo "$proj" > "$ITH_STATE/last_project"
@@ -72,7 +72,9 @@ case "${1:-}" in
     fi
     id="$(find_window "$group" "$proj")"
     if [ -z "$id" ]; then
-      dir="$(ith_worktree "$proj" "$group")"    # its own copy of the project, on branch ithaca/<agent>
+      wname="$group"   # copies made before Ithaca moved to OpenCode keep their folder and branch (ithaca/claude)
+      [ "$group" = agent ] && [ -d "$ITH_WORKTREES/$proj/claude" ] && [ ! -d "$ITH_WORKTREES/$proj/agent" ] && wname=claude
+      dir="$(ith_worktree "$proj" "$wname")"    # its own copy of the project, on branch ithaca/<agent>
       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n "$proj" -c "$dir" \
            "${ITHACA_RUN_CMD:-/opt/ithaca/bin/ith-run} $group $restore")
       mark "$id" "$group" "$proj"; tmux set -w -t "$id" @ith_dir "$dir"
@@ -82,7 +84,7 @@ case "${1:-}" in
 
   cycle)
     IFS='|' read -r cid cgroup _ < <(current)
-    case "$cgroup" in claude|local) ;; *) exit 0 ;; esac
+    case "$cgroup" in agent|local) ;; *) exit 0 ;; esac
     mapfile -t ids < <(ith_windows | awk -F'|' -v g="$cgroup" '$2==g {print $3 "|" $1}' | sort | cut -d'|' -f2)
     [ "${#ids[@]}" -gt 1 ] || exit 0
     for i in "${!ids[@]}"; do [ "${ids[$i]}" = "$cid" ] && break; done
@@ -108,10 +110,10 @@ case "${1:-}" in
 
   remember)
     IFS='|' read -r cid cgroup cproj < <(current)
-    case "$cgroup" in claude|local) tmux set -q -t "=$ITH_SESSION" "@ith_last_$cgroup" "$cid"; [ -n "$cproj" ] && echo "$cproj" > "$ITH_STATE/last_project" ;; esac ;;
+    case "$cgroup" in agent|local) tmux set -q -t "=$ITH_SESSION" "@ith_last_$cgroup" "$cid"; [ -n "$cproj" ] && echo "$cproj" > "$ITH_STATE/last_project" ;; esac ;;
 
   save)   # what's open now, plus anything saved earlier that's still starting up
-    { cat "$ITH_STATE/layout" 2>/dev/null; ith_windows | awk -F'|' '($2=="claude" || $2=="local") && $3!="" {print $2, $3}'; } \
+    { cat "$ITH_STATE/layout" 2>/dev/null; ith_windows | awk -F'|' '($2=="agent" || $2=="local") && $3!="" {print $2, $3}'; } \
       | awk 'NF==2 && !seen[$0]++' > "$ITH_STATE/layout.tmp" && mv "$ITH_STATE/layout.tmp" "$ITH_STATE/layout" ;;
 
   forget)
@@ -121,8 +123,8 @@ case "${1:-}" in
   stop)
     IFS='|' read -r cid cgroup cproj < <(current)
     case "$cgroup" in
-      claude|local) "$0" forget "$cgroup" "$cproj"; tmux kill-window -t "$cid" ;;
-      *) tmux display-message "Nothing to stop here: switch to a Claude or Local AI tab first." ;;
+      agent|local) "$0" forget "$cgroup" "$cproj"; tmux kill-window -t "$cid" ;;
+      *) tmux display-message "Nothing to stop here: switch to a Coding or Local AI tab first." ;;
     esac ;;
 
   keys)

@@ -7,7 +7,7 @@ home="/home/$user"
 # SSH logins start with a clean environment, so hand the ithaca settings (and the time zone) to every
 # ithaca script through a small file. Secrets don't go here: the Slack webhook is read from its own file.
 mkdir -p /run/ithaca
-{ for v in $(compgen -e | grep -E '^(ITHACA_[A-Z_]+|TZ)$' | grep -v SLACK); do printf 'export %s=%q\n' "$v" "${!v}"; done; } > /run/ithaca/env
+{ for v in $(compgen -e | grep -E '^(ITHACA_[A-Z0-9_]+|TZ)$' | grep -v SLACK); do printf 'export %s=%q\n' "$v" "${!v}"; done; } > /run/ithaca/env
 chmod 644 /run/ithaca/env
 for secret in slack_webhook status_token events_token; do   # private files: yours only
   [ -f "/etc/ithaca/$secret" ] && chown "$user:$user" "/etc/ithaca/$secret" && chmod 600 "/etc/ithaca/$secret"
@@ -32,18 +32,17 @@ mkdir -p "$home/.cache" "$home/.local/bin" "$home/.local/state/ithaca" "$home/.c
 chown "$user:$user" "$home" "$home/.zshrc" "$home/.tmux.conf" "$home/.cache" "$home/.local" "$home/.local/bin" \
   "$home/.local/state" "$home/.local/state/ithaca" "$home/.config" "$home/.config/ithaca"
 
-# Claude Code: Anthropic's own installer, once, into your home so it keeps itself up to date. Then its hooks
-# report what each agent is doing (working / waiting for you / idle) to the tab bar. Merged into your
-# settings, never replacing them.
-if [ ! -x "$home/.local/bin/claude" ]; then
-  as_user 'curl -fsSL https://claude.ai/install.sh | bash' > /var/log/claude-install.log 2>&1 || true
-fi
-as_user '. /run/ithaca/env; /opt/ithaca/bin/ith-setup-claude' > /var/log/ithaca-setup.log 2>&1 || true
 # Local AI: point OpenCode at your own models (ITHACA_OLLAMA_URL), if they answer.
-as_user '. /run/ithaca/env; /opt/ithaca/bin/ith-setup-local' >> /var/log/ithaca-setup.log 2>&1 || true
+as_user '. /run/ithaca/env; /opt/ithaca/bin/ith-setup-local' > /var/log/ithaca-setup.log 2>&1 || true
+# The agent: OpenCode on your home machines only, with Ithaca's boundary; its background service, and the
+# watcher that tells the tab bar, your phone and Command Center what each window is doing. A fresh service
+# password each start.
+as_user '. /run/ithaca/env; /opt/ithaca/bin/ith-agent-config' >> /var/log/ithaca-setup.log 2>&1 || true
+as_user 'rm -f ~/.config/opencode/service.json; opencode service stop; opencode service start' >> /var/log/ithaca-setup.log 2>&1 || true
+as_user '. /run/ithaca/env; setsid /opt/ithaca/bin/ith-agent-watch > ~/.local/state/ithaca/agent-watch.log 2>&1 < /dev/null &' || true
 
 # Sidecar: open on its Git view (td, its first view, is a separate tool most people won't have) and show
-# Claude conversations. Only when you have no Sidecar settings yet.
+# conversations. Only when you have no Sidecar settings yet.
 if [ ! -f "$home/.config/sidecar/config.json" ]; then
   as_user 'mkdir -p ~/.config/sidecar && printf "%s\n" "{\"plugins\": {\"td-monitor\": {\"enabled\": false}, \"conversations\": {\"enabled\": true}}}" > ~/.config/sidecar/config.json'
 fi

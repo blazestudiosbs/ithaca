@@ -27,7 +27,7 @@ class CodingTab(unittest.TestCase):
         os.chmod(fake, 0o755)
         self.env = {**os.environ, "TMUX_TMPDIR": t, "XDG_STATE_HOME": os.path.join(t, "state"), "XDG_CONFIG_HOME": os.path.join(t, "conf"),
                     "ITHACA_PROJECTS": projects, "ITHACA_SESSION": "t", "ITHACA_TABS": "coding", "ITHACA_SHELL": "off",
-                    "ITHACA_RUN_CMD": fake, "ITHACA_MODEL_URL": "", "ITHACA_OLLAMA_URL": ""}
+                    "ITHACA_RUN_CMD": fake, "ITHACA_MODEL_URL": "", "ITHACA_OLLAMA_URL": "", "ITHACA_AGENT_SERVICE": "off"}
         self.env.pop("TMUX", None)
         os.makedirs(os.path.join(t, "state", "ithaca"))
         with open(os.path.join(t, "state", "ithaca", "layout"), "w") as fh:
@@ -46,7 +46,7 @@ class CodingTab(unittest.TestCase):
 
     def test_only_coding_starts_and_its_projects_come_back(self):
         self.run_(f"{BIN}/ith-start")
-        self.assertEqual(self.windows(), ["claude|demo", "home|"])   # Local AI's project isn't reopened
+        self.assertEqual(self.windows(), ["agent|demo", "home|"])   # Local AI's project isn't reopened
         self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "conf", "ithaca", "local-only")))
         self.assertEqual(self.run_("tmux", "list-keys", "-T", "prefix", "c").stdout.strip(), "")   # no shell window key
 
@@ -56,9 +56,9 @@ class CodingTab(unittest.TestCase):
             self.run_(f"{BIN}/ith-go", "tab", tab)
         self.run_(f"{BIN}/ith-go", "open", "local", "other")
         self.run_(f"{BIN}/ith-go", "open", "sidecar", "other")
-        self.assertEqual(self.windows(), ["claude|demo", "home|"])
-        self.run_(f"{BIN}/ith-go", "open", "claude", "other")             # Coding takes any project
-        self.assertEqual(self.windows(), ["claude|demo", "claude|other", "home|"])
+        self.assertEqual(self.windows(), ["agent|demo", "home|"])
+        self.run_(f"{BIN}/ith-go", "open", "agent", "other")             # Coding takes any project
+        self.assertEqual(self.windows(), ["agent|demo", "agent|other", "home|"])
 
     def test_the_emergency_shell_only_when_switched_on(self):
         self.run_(f"{BIN}/ith-start", ITHACA_SHELL="on")
@@ -72,13 +72,13 @@ class CodingTab(unittest.TestCase):
         self.assertIn("Coding", bar)
         for other in ("Local AI", "Sidecar", "Blackhat", "Shell"):
             self.assertNotIn(other, bar)
-        keys = self.run_(f"{BIN}/ith-keys", "claude", "claude", "160").stdout
+        keys = self.run_(f"{BIN}/ith-keys", "opencode", "agent", "160").stdout
         self.assertNotIn("tabs", keys)
 
     def test_without_the_setting_every_tab_is_there(self):
         self.run_(f"{BIN}/ith-start", ITHACA_TABS="")
         groups = {w.split("|")[0] for w in self.windows()}
-        self.assertTrue({"shell", "sidecar", "claude", "local"} <= groups, groups)
+        self.assertTrue({"shell", "sidecar", "local"} <= groups, groups)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "conf", "ithaca", "local-only")))
 
 

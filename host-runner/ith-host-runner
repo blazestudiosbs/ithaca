@@ -11,7 +11,7 @@ is read from its running container's compose labels, not from the request. The i
 `ref` (an id, checked like the request id) naming a task Command Center wrote into its own config folder,
 which Ithaca's sessions can't write to: a fix runs only if Command Center has recorded the owner's yes there.
 
-Long jobs (training, Claude on infrastructure) run in the background with their own lock, so a three-hour
+Long jobs (training, the agent on infrastructure) run in the background with their own lock, so a three-hour
 training run doesn't hold up a deploy.
 
 Runs as the user who installed it (who must be in the docker group), never as root.
@@ -298,18 +298,55 @@ def train_wakeword(job: Job) -> str:
         return "done"
 
 
-# ----------------------------------------------------------------------------- Claude on the infrastructure
-CLAUDE = Path.home() / ".local" / "bin" / "claude"
-READ_ONLY = [
-    "Read", "Grep", "Glob",
-    *[f"Bash({c}:*)" for c in (
-        "docker ps", "docker logs", "docker inspect", "docker stats --no-stream", "docker images",
-        "docker system df", "docker compose ls", "docker compose ps", "docker compose logs", "docker compose config",
-        "docker network ls", "docker network inspect", "docker volume ls",
-        "journalctl", "systemctl status", "systemctl list-units", "systemctl list-timers", "systemctl show",
-        "df", "du", "free", "uptime", "ps", "top -bn1", "ls", "cat", "head", "tail", "grep", "wc", 
-        "stat", "ip addr", "ip route", "ss", "lsblk", "findmnt", "uname", "hostname", "date", "tailscale status")],
-]
+# ----------------------------------------------------------------------------- the agent on the infrastructure
+# OpenCode on the owner's Mac (Ithaca's home model, Ithaca's key file); never a hosted model.
+OPENCODE = Path(os.environ.get("ITHACA_HOST_OPENCODE") or Path.home() / ".opencode" / "bin" / "opencode")
+READERS = (
+    "docker ps", "docker logs", "docker inspect", "docker stats --no-stream", "docker images",
+    "docker system df", "docker compose ls", "docker compose ps", "docker compose logs", "docker compose config",
+    "docker network ls", "docker network inspect", "docker volume ls",
+    "journalctl", "systemctl status", "systemctl list-units", "systemctl list-timers", "systemctl show",
+    "df", "du", "free", "uptime", "ps", "top -bn1", "ls", "cat", "head", "tail", "grep", "wc",
+    "stat", "ip addr", "ip route", "ss", "lsblk", "findmnt", "uname", "hostname", "date", "tailscale status")
+# Last match wins: these come after the readers, so a reader that writes or runs something else is refused.
+NOT_READING = ("*>*", "*$(*", "*`*", "* -exec*", "* -delete*", "* -ok *", "*tee *", "*sudo*")
+
+
+def infra_permissions(read_only: bool) -> dict:
+    if not read_only:   # the owner approved the plan word for word: like the old full-permission run
+        return {"edit": "allow", "bash": "allow", "webfetch": "deny", "external_directory": "allow"}
+    bash = {"*": "deny"}
+    for command in READERS:
+        bash[command] = "allow"
+        bash[command + " *"] = "allow"
+    bash.update({pattern: "deny" for pattern in NOT_READING})
+    return {"edit": "deny", "bash": bash, "webfetch": "deny", "external_directory": "allow"}
+
+
+def infra_config(read_only: bool) -> str:
+    ithaca = compose_dir(ITHACA)
+    url = ""
+    try:
+        for line in (ithaca / ".env").read_text().splitlines():
+            if line.startswith("ITHACA_MODEL_URL="):
+                value = line.split("=", 1)[1].strip().strip('"').split()
+                url = value[0].rstrip("/") if value else ""
+    except OSError:
+        pass
+    data = Path(os.environ.get("ITHACA_DATA") or ithaca / "data")
+    key = next((k for k in (data / "etc" / "model_key", Path.home() / ".local/share/ithaca/etc/model_key") if k.is_file()), None)
+    if not re.match(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?$", url) or key is None:
+        raise RuntimeError("Ithaca has no home model set up (ITHACA_MODEL_URL and its key), so nothing was looked at.")
+    return json.dumps({
+        "$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
+        "enabled_providers": ["home"], "disabled_providers": ["opencode"],
+        "provider": {"home": {"npm": "@ai-sdk/openai-compatible", "name": "Mac",
+                              "options": {"baseURL": url + "/v1", "apiKey": "{file:" + str(key) + "}"},
+                              "models": {"model": {"name": "Qwen", "tool_call": True,
+                                                   "limit": {"context": 49152, "output": 8192}}}}},
+        "model": "home/model", "small_model": "home/model",
+        "permission": infra_permissions(read_only),
+    })
 LOOK_PROMPT = """You are investigating a problem on a home server for its owner, at the request of Vera, their assistant.
 You can only READ right now (logs, containers, services, disk, config); nothing may be changed in this step.
 
@@ -352,14 +389,37 @@ def last_json(text: str) -> dict:
     return {}
 
 
-def run_claude(job: Job, prompt: str, extra: list, timeout: int) -> dict:
-    if not CLAUDE.is_file():
-        raise RuntimeError(f"Claude isn't installed at {CLAUDE}.")
-    out = job.run([str(CLAUDE), "-p", prompt, "--output-format", "json", *extra], cwd=str(Path.home()), timeout=timeout)
-    reply = last_json(out)
-    if not isinstance(reply, dict) or "result" not in reply:
-        raise RuntimeError("Claude's answer couldn't be read.")
-    return {"session_id": reply.get("session_id", ""), "text": reply.get("result") or "", "answer": last_json(reply.get("result") or "")}
+def run_agent(job: Job, prompt: str, read_only: bool, timeout: int, session: str = "") -> dict:
+    if not OPENCODE.is_file():
+        raise RuntimeError(f"OpenCode isn't installed at {OPENCODE}.")
+    args = [str(OPENCODE), "run", "--format", "json", "-m", "home/model", "--dir", str(Path.home())]
+    if session:
+        args += ["--session", session]
+    env_before = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    os.environ["OPENCODE_CONFIG_CONTENT"] = infra_config(read_only)
+    try:
+        out = job.run([*args, prompt], cwd=str(Path.home()), timeout=timeout)
+    finally:
+        if env_before is None:
+            os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
+        else:
+            os.environ["OPENCODE_CONFIG_CONTENT"] = env_before
+    session_id, texts = session, []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        session_id = str(event.get("sessionID") or session_id)
+        part = event.get("part") or {}
+        if event.get("type") == "text" and isinstance(part, dict) and part.get("text"):
+            texts.append(str(part["text"]))
+    text = "\n".join(texts).strip()
+    if not text:
+        raise RuntimeError("The agent's answer couldn't be read.")
+    return {"session_id": session_id, "text": text, "answer": last_json(text)}
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -369,18 +429,16 @@ def write_json(path: Path, data: dict) -> None:
 
 
 def infra_look(job: Job) -> str:
-    """Claude, read-only, works out what happened and proposes a fix (written to look.json for Vera to read out)."""
+    """The agent, read-only, works out what happened and proposes a fix (written to look.json for Vera to read out)."""
     folder = infra_dir(job)
     task = json.loads((folder / "task.json").read_text())
-    reply = run_claude(job, LOOK_PROMPT.format(problem=str(task.get("problem", ""))[:12000]),
-                       ["--allowedTools", *READ_ONLY, "--disallowedTools", "Edit", "Write", "NotebookEdit",
-                        "--max-turns", "40"], timeout=25 * 60)
+    reply = run_agent(job, LOOK_PROMPT.format(problem=str(task.get("problem", ""))[:12000]), True, timeout=25 * 60)
     write_json(folder / "look.json", {**reply, "finished": now()})
     return (reply["answer"].get("what_happened") or "Looked into it.")[:300]
 
 
 def infra_fix(job: Job) -> str:
-    """Carries out the plan the owner approved, word for word, continuing the same Claude conversation."""
+    """Carries out the plan the owner approved, word for word, continuing the same agent conversation."""
     folder = infra_dir(job)
     look = json.loads((folder / "look.json").read_text())
     approved = json.loads((folder / "approved.json").read_text()) if (folder / "approved.json").is_file() else {}
@@ -390,11 +448,10 @@ def infra_fix(job: Job) -> str:
     if (folder / "fix.json").exists():
         raise RuntimeError("This plan was already carried out.")
     write_json(folder / "fix.json", {"status": "running", "started": now()})
-    extra = ["--dangerously-skip-permissions", "--max-turns", "80"]
-    if look.get("session_id"):
-        extra += ["--resume", look["session_id"]]
+    session = str(look.get("session_id") or "")
     try:
-        reply = run_claude(job, FIX_PROMPT.format(plan=plan), extra, timeout=40 * 60)
+        reply = run_agent(job, FIX_PROMPT.format(plan=plan), False, timeout=40 * 60,
+                          session=session if re.match(r"^ses_[A-Za-z0-9]{8,64}$", session) else "")
     except Exception as exc:
         write_json(folder / "fix.json", {"status": "failed", "error": str(exc)[:500], "finished": now()})
         raise
@@ -403,8 +460,8 @@ def infra_fix(job: Job) -> str:
 
 
 JOBS = {
-    "infra-look": (infra_look, "Claude reads logs and state, works out a problem and proposes a fix (no changes)"),
-    "infra-fix": (infra_fix, "Claude carries out a fix the owner approved by voice"),
+    "infra-look": (infra_look, "The agent (OpenCode on a home model) reads logs and state, works out a problem and proposes a fix (no changes)"),
+    "infra-fix": (infra_fix, "The agent carries out a fix the owner approved by voice"),
     "train-wakeword": (train_wakeword, "Retrain the 'Vera' wake word (nightly); publish it only if it's better"),
     "build-vera-app": (build_vera_app, "Build the Vera phone app and publish it for download"),
     "merge-cc-worktree": (merge_cc_worktree, "Commit the cc-ariadne worktree and merge it into the deployed branch (no push)"),

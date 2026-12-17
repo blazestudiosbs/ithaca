@@ -562,7 +562,7 @@ class ProjectsAndRepos(unittest.TestCase):
 
 
 class Screen(unittest.TestCase):
-    """The Blackhat screen: like Claude's, replies under a ⏺ marker, kept inside the margin, with a summary."""
+    """The Blackhat screen: replies under a ⏺ marker, kept inside the margin, with a summary."""
     def setUp(self):
         self.ask = load_ask()
         self.out = []
@@ -695,8 +695,9 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("tools", bodies[-1])
 
     def test_the_agent_prompt_drops_the_cant_see_files_line(self):
-        self.assertIn("/claude", self.ask.system_prompt())
-        self.assertNotIn("/claude", self.ask.system_prompt(agent=True))
+        self.assertIn("or see files", self.ask.system_prompt())
+        self.assertNotIn("or see files", self.ask.system_prompt(agent=True))
+        self.assertNotIn("claude", self.ask.system_prompt().lower())
         bh = load_ask(blackhat=True)
         with patch.object(bh, "current_project", lambda: "demo"), patch.object(bh, "project_brief", lambda n: "brief"), \
                 patch.object(bh, "HANDOFF", True):
