@@ -6,7 +6,8 @@ the last rule that matches decides. They are built in four layers:
   1. everything asks
   2. commands on the list run: programs that only read, git's reading commands plus add/commit, the project's
      tests and builds, and plain file changes (mkdir, touch, cp, mv, rm)
-  3. any redirection (> or <) asks again; `<listed command> … 2>&1` is let back in (it writes no file)
+  3. any redirection (> or <) asks again; `<listed command> … 2>&1` and `… 2>/dev/null` are let back in (they
+     write no file), and a second redirection asks again
   4. anything risky in the arguments asks, whatever the command: an absolute or home path or `..` (so the
      project is the only place commands reach; use paths relative to it), $ and backticks, options that make
      a listed program run or write something (find -exec, rg --pre, fd -x, sort -o, sed -i, git --output,
@@ -75,6 +76,14 @@ def shell_rules() -> list[dict]:
     out += [rule("shell", f"{p} 2>&1", "allow") for p in listed + GIT_EXACT]
     out += [rule("shell", p, "ask") for p in PATHS + EXPANSION + RISKY + SECRETS]
     out += [rule("shell", f"{c} {p}", "ask") for c in CHANGERS for p in STEERING]
+    # Layer 5: `<listed command> … 2>/dev/null` runs (errors thrown away, no file written), then everything above
+    # that it could undo asks again. A second redirection anywhere asks: `echo x > .git/hooks/… 2>&1` writes a file.
+    out += [rule("shell", f"{p} * 2>/dev/null", "allow") for p in listed]
+    out += [rule("shell", f"{p} 2>/dev/null", "allow") for p in listed + GIT_EXACT]
+    out += [rule("shell", p, "ask") for p in ["*>*>*", "*<*"] + [x for x in PATHS if x != "*>/*"] + EXPANSION + RISKY
+            + SECRETS]
+    out += [rule("shell", f"{c} {p}", "ask") for c in CHANGERS for p in STEERING]
+    out += [rule("shell", f"*>*{p}", "ask") for p in STEERING]
     return out
 
 

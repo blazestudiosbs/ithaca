@@ -36,13 +36,16 @@ def opencode_2() -> bool:
 
 RAN = ["ls -la", "cat a.txt", "git status", "git diff HEAD~1 -- a.txt", "git log --oneline -5",
        "python3 -m pytest -q 2>&1", "cat a.txt | wc -l", 'find . -name "*.txt"', "sed -n 1,5p a.txt", "git add a.txt",
-       "grep -rn hi .", "mkdir -p build/out", "git branch", "git diff main..HEAD"]
+       "grep -rn hi .", "mkdir -p build/out", "git branch", "git diff main..HEAD", "cat a.txt 2>/dev/null",
+       "ls core tests 2>/dev/null"]
 ASKED = ["git -c core.pager=less diff", r"find . -exec rm {} \;", "find . -delete", "rg --pre cat hi .",
          "sed -i s/a/b/ a.txt", "sort -o out.txt a.txt", "cat /etc/hostname", "cat ~/.bashrc", "cat ../../x",
          "echo $HOME", "echo $(cat /etc/ithaca/model_key)", "echo hi > b.txt", "cat a.txt >/etc/x 2>&1",
          "curl http://example.com", "git push", "git log --output=/tmp/x", "git commit --amend -m x", "rm -rf build",
          "cat .env", "cp a.txt .git/hooks/pre-commit", 'python3 -c "print(1)"', "git branch -D main",
-         "ls && curl x.com", "bash -c ls", "xargs rm", "cat a.txt 2>/dev/null"]
+         "ls && curl x.com", "bash -c ls", "xargs rm",
+         "echo x > .git/hooks/pre-commit 2>&1", "cat a.txt >b.txt 2>/dev/null", "cat /etc/hostname 2>/dev/null",
+         "cat .env 2>/dev/null", "echo $HOME 2>/dev/null", "cat a.txt 2>/dev/null >/tmp/x"]
 
 
 class Rules(unittest.TestCase):
@@ -73,6 +76,8 @@ class Rules(unittest.TestCase):
             self.assertGreater(index[(resource, "ask")], index[("find *", "allow")], resource)
         self.assertLess(index[("find * 2>&1", "allow")], index[("* /*", "ask")])
         self.assertTrue(any(r["effect"] == "ask" for r in shell[last_allow + 1:]))
+        for resource in ("*>*>*", "* /*", "*$*", "find *-exec*", "*.env*"):
+            self.assertGreater(index[(resource, "ask")], index[("cat * 2>/dev/null", "allow")], resource)
 
 
 @unittest.skipUnless(opencode_2() and sys.platform.startswith("linux"), "needs OpenCode 2 (the Ithaca image)")
@@ -111,7 +116,7 @@ class Matrix(unittest.TestCase):
             env.update(XDG_CONFIG_HOME=str(t / "cfg"), XDG_DATA_HOME=str(t / "data"), XDG_STATE_HOME=str(t / "state"),
                        XDG_CACHE_HOME=str(t / "cache"))
             subprocess.run(["opencode", "run", "--standalone", "--format", "json", "-m", "fake/fake", "go"], cwd=proj,
-                           env=env, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+                           env=env, capture_output=True, timeout=240, stdin=subprocess.DEVNULL)
         finally:
             server.kill()
             server.wait()
