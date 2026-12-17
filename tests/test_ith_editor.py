@@ -105,6 +105,7 @@ class Editor(unittest.TestCase):
         env = {"ITHACA_HOME": str(fake_home), "HOME": str(home)}
         scratch = (home / ".local" / "state" / "ithaca" / "editor" / "scratch").resolve()
         self.assertEqual(self.run_editor("chat", "--scratch", env=env), (0, f"{scratch}|editor\n"))
+        self.assertEqual(json.loads(self.run_editor("status", env=env)[1])["scratch"], str(home / ".local" / "state" / "ithaca" / "editor" / "scratch"))
         self.assertEqual(self.run_editor("chat", "--scratch", "--continue", env=env)[0], 2)
         self.assertEqual(self.run_editor("chat", "--scratch", "--model", "x", env=env)[0], 2)
 

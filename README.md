@@ -77,7 +77,7 @@ a chat panel. It asks the workspace through one command, `ith-editor`, which ans
 | `ith-editor hello` / `status` | who and where, the agent (`opencode`) and protocol (`acp`), the home model and whether it answers |
 | `ith-editor projects` | the project folders, with branch and number of uncommitted changes |
 | `ith-editor chat <folder>` | runs the agent in that project folder without a screen (`ith-run editor`), speaking the [Agent Client Protocol](https://agentclientprotocol.com) on stdin/stdout |
-| `ith-editor chat --scratch` | the same with no project, for general questions: runs in `~/.local/state/ithaca/editor/scratch` |
+| `ith-editor chat --scratch` | the same with no project, for general questions: runs in `~/.local/state/ithaca/editor/scratch` (`status` names it as `scratch`, for the editor to open the session there) |
 
 It is the Coding tab's agent with the same settings and boundary, working in the project's own folder (not a separate
 copy), so the files open in the editor are the ones it edits. `chat` only starts in a folder under your projects folder.

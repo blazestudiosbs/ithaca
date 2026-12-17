@@ -80,6 +80,11 @@ def agent_model() -> str:
         return ""
 
 
+def scratch_dir() -> Path:
+    """Where a chat with no project works (ith-editor chat --scratch): the session's folder for the editor to name."""
+    return Path.home() / ".local" / "state" / "ithaca" / "editor" / "scratch"
+
+
 def status() -> dict:
     return {
         "agent": "opencode",
@@ -88,6 +93,7 @@ def status() -> dict:
         "server": "llama.cpp" if os.environ.get("ITHACA_MODEL_URL") else "ollama" if model_url() else "",
         "model": agent_model(),
         "model_up": model_up() if model_url() else False,
+        "scratch": str(scratch_dir()),
     }
 
 
@@ -136,7 +142,7 @@ def chat(args: list[str]) -> int:
     if not args:
         return fail("chat needs a project folder, or --scratch")
     if args[0] == "--scratch":
-        folder = Path.home() / ".local" / "state" / "ithaca" / "editor" / "scratch"
+        folder = scratch_dir()
         folder.mkdir(parents=True, exist_ok=True)
     else:
         folder = project_folder(args[0])
