@@ -128,6 +128,17 @@ class Scrub(unittest.TestCase):
         self.assertNotIn("extra", out)
         self.assertEqual(out["questions"][0]["options"], [{"label": "A", "description": ""}])
 
+    def test_permission_details_for_vera(self):
+        with patch.object(self.voice, "secret_values", lambda: ["hunter22secret"]):
+            out = self.voice.clean_event({"agent": "opencode", "pane": "%3", "kind": "permission", "fingerprint": "per_x",
+                                          "action": "shell; rm", "resources": ["cat notes.md", "echo hunter22secret", 5],
+                                          "task": "fdc5e2a257"})
+            bad = self.voice.clean_event({"pane": "%3", "kind": "permission", "task": "../../x"})
+        self.assertEqual(out["action"], "shellrm")
+        self.assertEqual(out["resources"], ["cat notes.md", "echo [secret left out]"])
+        self.assertEqual(out["task"], "fdc5e2a257")
+        self.assertNotIn("task", bad)
+
 
 class FakeAgent:
     """Stands in for ith_agent's calls to OpenCode."""

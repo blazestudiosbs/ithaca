@@ -364,7 +364,9 @@ def answer(pane: str, expected: str, request: dict) -> int:
             return done(True, "Sent.")
         if expected in asks:
             if action == "escape" or (action == "choose" and str(request.get("key")) == "2"):
-                ith_agent.reply_permission(sid, expected, False)
+                # why it was turned down (Vera's reason), so the agent can find another way
+                why = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("message", ""))).split())[:500]
+                ith_agent.reply_permission(sid, expected, False, why)
                 return done(True, "Turned down.")
             if action == "choose" and str(request.get("key")) == "1":
                 ith_agent.reply_permission(sid, expected, True)

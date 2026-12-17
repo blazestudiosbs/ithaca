@@ -81,6 +81,12 @@ def clean_event(event: dict) -> dict:
     out["detail"] = [scrub(d, known)[:300] for d in (event.get("detail") or [])[:6]]
     out["options"] = [{"key": str(o.get("key", ""))[:4], "label": scrub(o.get("label", ""), known)[:120]}
                       for o in (event.get("options") or [])[:6] if isinstance(o, dict)]
+    if event.get("action"):
+        out["action"] = re.sub(r"[^a-z_]", "", str(event["action"]))[:40]
+    if event.get("resources"):
+        out["resources"] = [scrub(r, known)[:500] for r in event["resources"][:6] if isinstance(r, str)]
+    if re.fullmatch(r"[a-f0-9]{6,16}", str(event.get("task") or "")):
+        out["task"] = event["task"]
     if event.get("questions"):
         out["questions"] = [{"question": scrub(q.get("question", ""), known)[:300], "header": scrub(q.get("header", ""), known)[:40],
                              "multi": bool(q.get("multi")),

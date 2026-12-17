@@ -126,7 +126,11 @@ class Watcher:
                     request = next(r for r in asks if str(r.get("id")) == rid)
                     voice({"agent": "opencode", "pane": pane, "project": project, "kind": "permission",
                            "question": "Allow it?", "detail": [ith_agent.describe_permission(request)],
-                           "options": [{"key": "1", "label": "Yes"}, {"key": "2", "label": "No"}], "fingerprint": rid})
+                           "options": [{"key": "1", "label": "Yes"}, {"key": "2", "label": "No"}], "fingerprint": rid,
+                           # what exactly it asks, so Vera can decide it for you (Command Center)
+                           "action": str(request.get("action", ""))[:40],
+                           "resources": [str(r) for r in (request.get("resources") or [])][:6],
+                           "task": key.split("~task-", 1)[1] if "~task-" in key else ""})
                 else:
                     form = next(f for f in questions if str(f.get("id")) == rid)
                     qs = form_questions(form)
