@@ -14,6 +14,7 @@ one `ith-home-model` picked, else the first Mac. Everything not listed here in t
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -206,6 +207,14 @@ def add_machine(kind: str, url: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    # One writer at a time: a run that waits on a sleeping Mac must not overwrite a machine a task just added.
+    os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    with open(PATH + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _main(argv)
+
+
+def _main(argv: list[str]) -> int:
     provider = ""
     if argv[:1] == ["--provider"]:
         if len(argv) != 3 or argv[1] not in ("llamacpp", "ollama") or not URL.match(argv[2]):
