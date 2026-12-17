@@ -31,7 +31,9 @@ PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.
 KEY_FILE = os.environ.get("ITHACA_MODEL_KEY_FILE", "/etc/ithaca/model_key")
 RULES = ["/opt/ithaca/config/opencode/QWEN.md", "/opt/ithaca/config/agent/ithaca.md"]
 URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?/?$")
-CONTEXT, OUTPUT = 49152, 8192   # a Mac's 64k context is shared by its slots: leave room for a second window
+CONTEXT, OUTPUT = 49152, 16384  # a Mac's 64k context is shared by its slots: leave room for a second window.
+# OUTPUT is also the ceiling for OpenCode's compaction summary, which Qwen thinks through first: 8192 ran out
+# ("Compaction summary reached the output token limit"), so long sessions couldn't be summarised.
 
 
 def _key() -> str:
