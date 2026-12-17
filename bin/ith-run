@@ -8,7 +8,11 @@ group="${1:-agent}"; restore="${2:-}"
 editor_args=(); if [ "$group" = editor ]; then shift; editor_args=("$@"); restore=""; fi
 . /opt/ithaca/bin/ith-lib
 export PATH="$HOME/.local/bin:/opt/ithaca/bin:$PATH"
-proj="$(tmux display -p -t "${TMUX_PANE:-}" '#{@ith_proj}' 2>/dev/null)"
+proj="${ITHACA_PROJ:-$(tmux display -p -t "${TMUX_PANE:-}" '#{@ith_proj}' 2>/dev/null)}"
+# Last resort: the project from the folder (its copy lives in $ITH_WORKTREES/<project>/<agent>).
+if [ -z "$proj" ] && [ -n "${ITH_WORKTREES:-}" ]; then
+  case "$PWD/" in "$ITH_WORKTREES"/*/*) proj="${PWD#"$ITH_WORKTREES"/}"; proj="${proj%%/*}" ;; esac
+fi
 # Run the agent; if you quit it yourself (not killed by a shutdown), forget it so a restart doesn't reopen it.
 run() { "$@"; code=$?; [ "$code" -lt 128 ] && [ -n "$proj" ] && /opt/ithaca/bin/ith-go forget "$group" "$proj"; return $code; }
 # After a restart: continue the last conversation. If there's none, it fails within seconds: start fresh.
@@ -22,6 +26,8 @@ resume() {
 # ith-answer and ith-agent-watch can follow and answer the same session. Each window keeps its session id
 # ($ITH_STATE/agent__<key>.session): after a restart the window reopens the same conversation.
 key="${ITHACA_KEY:-$(tmux display -p -t "${TMUX_PANE:-}" '#{@ith_key}' 2>/dev/null)}"; key="${key:-$proj}"
+# No name means no one can follow it (ith-agent-watch, Vera): don't start an agent window without one.
+[ -n "$key" ] || [ "$group" != agent ] || { echo "  Ithaca couldn't tell which project this window is for. Close it and open the project again."; read -r; exit 1; }
 session_file() { printf '%s/agent__%s.session' "$ITH_STATE" "$(printf '%s' "$1" | tr '/:' '__')"; }
 # Wait for a home model, instead of failing, when the Macs and the laptop are all asleep.
 wait_for_home_models() {

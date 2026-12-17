@@ -191,8 +191,9 @@ class Watch(unittest.TestCase):
         self.patches += [patch.object(self.watch, "windows", lambda: {"alpha": {"pane": "%5", "project": "alpha", "group": "agent"}}),
                          patch.object(self.watch, "background", lambda *a, **k: None),
                          patch.object(self.watch, "voice", self.sent.append),
-                         patch.object(self.watch.subprocess, "run", lambda *a, **k: None)]
-        for p in self.patches[-4:]:
+                         patch.object(self.watch.subprocess, "run", lambda *a, **k: None),
+                         patch.object(self.watch, "follow", lambda wins: None)]
+        for p in self.patches[-5:]:
             p.start()
         ith_agent.write_state("alpha", "session", "ses_abcdefgh1234")
 
@@ -228,6 +229,23 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.ith_agent.read_state("alpha", "state"), "idle")
         self.assertEqual([e["kind"] for e in self.sent[3:]], ["resolved", "finished"])
         self.assertEqual(self.sent[-1]["question"], "All done: tests pass.")
+
+    def test_a_window_follows_the_conversation_it_is_really_on(self):
+        # A new conversation started inside OpenCode, or one saved under no name, used to leave the window's key on
+        # an old session, so its asks never reached Command Center.
+        sessions = [{"id": "ses_oldoldold1234", "location": {"directory": "/w/alpha/agent"}, "time": {"updated": 10}},
+                    {"id": "ses_newnewnew1234", "location": {"directory": "/w/alpha/agent"}, "time": {"updated": 30}},
+                    {"id": "ses_childchild1234", "parentID": "ses_newnewnew1234",
+                     "location": {"directory": "/w/alpha/agent"}, "time": {"updated": 40}},
+                    {"id": "ses_elsewhere1234", "location": {"directory": "/w/beta/agent"}, "time": {"updated": 50}}]
+        wins = {"alpha": {"pane": "%5", "project": "alpha", "group": "agent", "dir": "/w/alpha/agent"},
+                "alpha~task-1": {"pane": "%6", "project": "alpha", "group": "task", "dir": "/w/alpha/agent"}}
+        self.ith_agent.write_state("alpha~task-1", "session", "ses_tasktask1234")
+        with patch.object(self.ith_agent, "api", lambda *a, **k: {"data": sessions}):
+            follow = load("ith-agent-watch").follow
+            follow(wins)
+        self.assertEqual(self.ith_agent.session_of("alpha"), "ses_newnewnew1234")
+        self.assertEqual(self.ith_agent.session_of("alpha~task-1"), "ses_tasktask1234")   # tasks keep their own
 
     def test_a_form_without_choices_stays_on_screen(self):
         self.assertEqual(self.watch.form_questions({"fields": [{"key": "name", "type": "string"}]}), [])

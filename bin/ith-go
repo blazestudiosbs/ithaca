@@ -75,7 +75,10 @@ case "${1:-}" in
       wname="$group"   # copies made before Ithaca moved to OpenCode keep their folder and branch (ithaca/claude)
       [ "$group" = agent ] && [ -d "$ITH_WORKTREES/$proj/claude" ] && [ ! -d "$ITH_WORKTREES/$proj/agent" ] && wname=claude
       dir="$(ith_worktree "$proj" "$wname")"    # its own copy of the project, on branch ithaca/<agent>
+      # The project goes in with the command: the window's @ith_proj is set only after the agent has started, and
+      # an agent that read it too early kept its conversation under no name (Vera never heard what it asked).
       id=$(tmux new-window -d -P -F '#{window_id}' -t "=$ITH_SESSION:" -n "$proj" -c "$dir" \
+           -e "ITHACA_PROJ=$proj" -e "ITHACA_KEY=$proj" \
            "${ITHACA_RUN_CMD:-/opt/ithaca/bin/ith-run} $group $restore")
       mark "$id" "$group" "$proj"; tmux set -w -t "$id" @ith_dir "$dir"
       "$0" save

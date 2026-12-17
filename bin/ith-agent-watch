@@ -33,15 +33,15 @@ def windows() -> dict[str, dict]:
     """key -> {pane, project, group} for every agent and task window."""
     try:
         out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F",
-                              "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_key}|#{@ith_checklist}"],
+                              "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_key}|#{@ith_checklist}|#{@ith_dir}"],
                              capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     found = {}
     for line in out.splitlines():
-        pane, group, proj, key, side = (line.split("|") + [""] * 5)[:5]
+        pane, group, proj, key, side, folder = (line.split("|") + [""] * 6)[:6]
         if group in ("agent", "task") and proj and not side:
-            found.setdefault(key or proj, {"pane": pane, "project": proj, "group": group})
+            found.setdefault(key or proj, {"pane": pane, "project": proj, "group": group, "dir": folder})
     return found
 
 
@@ -81,9 +81,35 @@ def form_questions(form: dict) -> list[dict]:
     return out
 
 
+def follow(wins: dict[str, dict]) -> None:
+    """Points each window's key at the conversation it is really on. Starting a new conversation inside OpenCode
+    (or a window that saved its session under no name) left the key on an old one, so its asks never reached
+    Command Center: the newest conversation in the window's own folder wins."""
+    try:
+        sessions = (ith_agent.api("GET", "/api/session") or {}).get("data") or []
+    except ith_agent.AgentError:
+        return
+    newest: dict[str, tuple[int, str]] = {}
+    for s in sessions if isinstance(sessions, list) else []:
+        if not isinstance(s, dict) or s.get("parentID"):
+            continue
+        folder = str((s.get("location") or {}).get("directory") or "")
+        when = int((s.get("time") or {}).get("updated") or 0)
+        sid = str(s.get("id") or "")
+        if folder and ith_agent.SESSION_ID.match(sid) and when > newest.get(folder, (0, ""))[0]:
+            newest[folder] = (when, sid)
+    for key, win in wins.items():
+        if win.get("group") != "agent" or not win.get("dir"):
+            continue
+        sid = newest.get(os.path.realpath(win["dir"]), newest.get(win["dir"], (0, "")))[1]
+        if sid and sid != ith_agent.session_of(key):
+            ith_agent.write_state(key, "session", sid)
+
+
 class Watcher:
     def __init__(self) -> None:
         self.seen: dict[str, dict] = {}   # key -> {state, asks: {id: fingerprint-kind}}
+        self.followed = 0.0
 
     def tick(self) -> None:
         try:
@@ -91,6 +117,9 @@ class Watcher:
         except ith_agent.AgentError:
             return
         wins = windows()
+        if time.monotonic() - self.followed >= 6:
+            self.followed = time.monotonic()
+            follow(wins)
         for key in ith_agent.known_keys():
             sid = ith_agent.session_of(key)
             if not sid:
