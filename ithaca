@@ -5,8 +5,7 @@
 #
 #   ithaca              open the workspace (starts the container if it isn't running)
 #   ithaca shell        a plain shell inside, as your user, without the workspace
-#   ithaca status       is the container up and healthy, and is local-only mode on
-#   ithaca local-only [on|off|status]   the never-hand-over-to-Claude switch
+#   ithaca status       is the container up and healthy
 #   ithaca up           (re)create the container from compose.yaml
 #   ithaca rebuild      rebuild the image from this checkout, then up (closes the windows inside)
 #   ithaca logs         follow the container logs
@@ -55,11 +54,9 @@ case "${1:-open}" in
   status)
     if _running; then
       echo "Ithaca: running ($(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no health check{{end}}' "$CONTAINER"))"
-      _in /opt/ithaca/bin/ith-local-only status
     else
       echo "Ithaca: not running (ithaca up starts it)"
     fi ;;
-  local-only)   shift; _ensure_up; _in /opt/ithaca/bin/ith-local-only "${1:-status}" ;;
   up)           _compose up -d ;;
   rebuild)      _confirm "rebuilding" "${2:-}"; _compose build && _compose up -d ;;
   logs)         _compose logs -f --tail=100 ;;

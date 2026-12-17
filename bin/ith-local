@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Hands a small, mechanical job to the free local model (what Claude's /local command runs).
+# Hands a small, mechanical job to the free local model (for small jobs you don't want the main model on).
 #   ith-local "<job>"
 # Works in its own copy of the project (worktree, branch ithaca/handoff) taken from the commit you're on,
 # runs OpenCode once with your home model, and saves what it changed as a patch for the caller to review.
-# It never commits or touches your copy: you (or Claude) apply the patch after checking it.
+# It never commits or touches your copy: you (or the agent) apply the patch after checking it.
 set -uo pipefail
 . /opt/ithaca/bin/ith-lib
 job="${*:-}"
@@ -28,7 +28,7 @@ prompt="$job
 
 Work only in this folder. Edit the files the job needs and nothing else. Don't commit, push or install anything. When done, say in two or three sentences what you changed."
 start=$(date +%s)
-out="$(cd "$wt" && timeout "${ITHACA_LOCAL_TIMEOUT:-900}" opencode run --auto --archived ${model:+--model "$model"} "$prompt" < /dev/null 2>&1)"
+out="$(cd "$wt" && timeout "${ITHACA_LOCAL_TIMEOUT:-900}" opencode run --archived ${model:+--model "$model"} "$prompt" < /dev/null 2>&1)"
 code=$?
 git -C "$wt" add -A
 patch="$ITH_STATE/handoff-$proj-$(date +%Y%m%d-%H%M%S).patch"

@@ -10,7 +10,7 @@ Everything Blackhat does is on screen while it happens, without a shell:
   Live     what the sub-agents are doing right now: their thinking, the files they read and edit, the commands
            and the project's tests as they run (when nothing runs, the last job's record)
   Links    connectors: your home models and what is on the GPU, the GPU swap's timer, the chat and code models,
-           OpenCode, GitHub (your gh login), the project, and Claude/the cloud (never used here)
+           OpenCode, GitHub (your gh login), the project, and the cloud (never used here)
 
 Wide screens show Chat beside Tasks and Live; narrow ones (a phone) show one at a time with tabs on top.
 Tab / Shift-Tab or a click picks a pane, PgUp/PgDn or the mouse wheel scrolls it, End follows the bottom again.
@@ -362,7 +362,7 @@ class App:
         if self.messages:
             self.b.note(f"Continuing your last conversation ({len(self.messages) // 2} questions). /new starts fresh.", "DIM")
         else:
-            self.b.note("Blackhat: uncensored, private, on your home models. Nothing here goes to Claude or the "
+            self.b.note("Blackhat: uncensored, private, on your home models. Nothing here goes to the "
                         "cloud. /help lists the commands.", "DIM")
         self.load_last_job()
         threading.Thread(target=self.worker, daemon=True).start()
@@ -633,9 +633,6 @@ class App:
                 b.note("Thrown away.", "DIM")
             else:
                 b.note("Kept.", "DIM")
-            return
-        if q.startswith("/claude"):
-            b.note("Blackhat never hands anything to Claude. Use the Ask tab (Alt+6) for that.", "AMBER")
             return
         if not A.URL:
             b.note("No home models are set up (ITHACA_OLLAMA_URL).", "AMBER")
@@ -1248,7 +1245,7 @@ class App:
     def link_lines(self, room, short=False):
         names = (("models", "Home models"), ("loaded", "On the GPU"), ("gpu", "GPU swap"), ("chat", "Chat model"),
                  ("code", "Code model"), ("opencode", "OpenCode"), ("github", "GitHub"), ("project", "Project"),
-                 ("waiting", "Waiting code"), ("cloud", "Claude/cloud"))
+                 ("waiting", "Waiting code"), ("cloud", "Cloud"))
         out = []
         label_w = 13 if room > 40 else 0
         for key, label in names:
@@ -1566,7 +1563,7 @@ scratch folder with no project) and answers from what really happened. Live show
   /done             give the GPU back to {A.MAIN_MODEL} now
   /stop or Esc      stop what is running              /quit  close this tab (Alt+7 opens it again)
 Panes: Tab / Shift-Tab or a click picks one; PgUp/PgDn or the wheel scrolls; End follows the bottom again.
-Ctrl-T shows or folds the model's thinking. This tab never hands anything to Claude or the cloud."""
+Ctrl-T shows or folds the model's thinking. This tab never hands anything to the cloud."""
 
 
 def main():

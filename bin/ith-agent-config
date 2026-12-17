@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Writes the agent's settings: OpenCode on your home machines only, with Ithaca's boundary.
+
+  ith-agent-config            write ~/.config/opencode/opencode.json (then the service is told to reload)
+  ith-agent-config --print    print what would be written
+  ith-agent-config --provider llamacpp|ollama URL
+                              print the provider id for that machine, adding it first when it's new
+
+Machines: the Macs' llama-servers (ITHACA_MODEL_URL, ITHACA_MODEL_URL_2; their key is read by OpenCode from
+/etc/ithaca/model_key at run time, so it is never copied into the settings), the laptop's Ollama (the "ollama"
+provider ith-setup-local writes) and any machine Command Center sent a task to ($ITH_CONF/machines.json).
+OpenCode's own hosted models stay off, so nothing reaches a model outside your machines. The default model is the
+one `ith-home-model` picked, else the first Mac. Everything not listed here in the file is kept.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ith_agent  # noqa: E402,F401 - loads the container's settings for SSH callers
+import ith_boundary  # noqa: E402
+
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ithaca")
+PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "opencode", "opencode.json")
+KEY_FILE = os.environ.get("ITHACA_MODEL_KEY_FILE", "/etc/ithaca/model_key")
+RULES = ["/opt/ithaca/config/opencode/QWEN.md", "/opt/ithaca/config/agent/ithaca.md"]
+URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?/?$")
+CONTEXT, OUTPUT = 49152, 8192   # a Mac's 64k context is shared by its slots: leave room for a second window
+
+
+def _key() -> str:
+    try:
+        with open(KEY_FILE, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def props(url: str) -> dict:
+    """llama-server's /props (context, vision), or {} when it doesn't answer."""
+    try:
+        request = urllib.request.Request(url.rstrip("/") + "/props", headers={"Authorization": f"Bearer {_key()}"})
+        with urllib.request.urlopen(request, timeout=4) as response:
+            return json.load(response)
+    except Exception:  # noqa: BLE001 - a Mac that's asleep or paused keeps its last settings
+        return {}
+
+
+def machines() -> list[dict]:
+    """[{id, kind: llamacpp|ollama, url}] from the environment and from tasks Command Center sent."""
+    out = []
+    for n, env in enumerate(("ITHACA_MODEL_URL", "ITHACA_MODEL_URL_2"), 1):
+        url = os.environ.get(env, "").strip().rstrip("/")
+        if URL.match(url):
+            out.append({"id": "mac" if n == 1 else f"mac{n}", "kind": "llamacpp", "url": url})
+    try:
+        with open(os.path.join(CONF, "machines.json"), encoding="utf-8") as fh:
+            extra = json.load(fh)
+    except (OSError, ValueError):
+        extra = []
+    for m in extra if isinstance(extra, list) else []:
+        url = str(m.get("url", "")).rstrip("/")
+        if URL.match(url) and m.get("kind") in ("llamacpp", "ollama") and re.match(r"^[a-z0-9-]{2,24}$", str(m.get("id", ""))) \
+                and all(x["url"] != url for x in out):
+            out.append({"id": m["id"], "kind": m["kind"], "url": url})
+    return out
+
+
+def provider_for(url: str, kind: str) -> str:
+    """The provider id for a machine's address ('' when it isn't known)."""
+    url = url.rstrip("/")
+    if kind == "ollama" and url == os.environ.get("ITHACA_OLLAMA_URL", "").rstrip("/"):
+        return "ollama"
+    return next((m["id"] for m in machines() if m["url"] == url and m["kind"] == kind), "")
+
+
+def llama_provider(machine: dict, label: str, before: dict | None = None) -> dict:
+    p = props(machine["url"])
+    old = ((before or {}).get("models") or {}).get("home")
+    if not p and isinstance(old, dict):   # asleep or paused: keep what it said last time, so nothing reloads for it
+        return {"npm": "@ai-sdk/openai-compatible", "name": label,
+                "options": {"baseURL": machine["url"] + "/v1", "apiKey": "{file:" + KEY_FILE + "}"},
+                "models": {"home": {**old, "tool_call": True}}}
+    n_ctx = (p.get("default_generation_settings") or {}).get("n_ctx") or p.get("n_ctx") or 65536
+    model = {"name": f"Qwen on {label}", "tool_call": True, "limit": {"context": min(CONTEXT, int(n_ctx)), "output": OUTPUT}}
+    if (p.get("modalities") or {}).get("vision"):
+        model.update(attachment=True, modalities={"input": ["text", "image"], "output": ["text"]})
+    return {"npm": "@ai-sdk/openai-compatible", "name": label,
+            "options": {"baseURL": machine["url"] + "/v1", "apiKey": "{file:" + KEY_FILE + "}"},
+            "models": {"home": model}}
+
+
+def ollama_provider(machine: dict, label: str, before: dict | None = None) -> dict:
+    models = {}
+    try:
+        with urllib.request.urlopen(machine["url"] + "/api/tags", timeout=4) as response:
+            names = [m.get("name", "") for m in json.load(response).get("models", [])]
+    except Exception:  # noqa: BLE001
+        names = []
+    for name in names:
+        if name and "embed" not in name.lower():
+            models[name] = {"name": name, "tool_call": True, "limit": {"context": 8192, "output": 2048}}
+    if not names and (before or {}).get("models"):
+        models = before["models"]
+    return {"npm": "@ai-sdk/openai-compatible", "name": label, "options": {"baseURL": machine["url"] + "/v1"}, "models": models}
+
+
+def default_model(cfg: dict) -> str:
+    """The model new windows use: ith-home-model's pick, else the first Mac, else the laptop's default."""
+    try:
+        with open(os.path.join(CONF, "home-model"), encoding="utf-8") as fh:
+            url = fh.read().split()[0].rstrip("/")
+    except (OSError, IndexError):
+        url = ""
+    for m in machines():
+        if m["url"] == url and m["kind"] == "llamacpp":
+            return f"{m['id']}/home"
+    providers = cfg.get("provider", {})
+    if any(p.startswith("mac") for p in providers):
+        return next(f"{p}/home" for p in providers if p.startswith("mac"))
+    current = str(cfg.get("model", ""))
+    return current if current.split("/")[0] in providers else ""
+
+
+def build(cfg: dict) -> dict:
+    cfg = dict(cfg)
+    cfg["$schema"] = "https://opencode.ai/config.json"
+    cfg["autoupdate"] = False
+    earlier = cfg.get("provider") or {}
+    providers = {k: v for k, v in earlier.items() if k == "ollama"}
+    for model in (providers.get("ollama") or {}).get("models", {}).values():
+        model["tool_call"] = True   # without it OpenCode gives the model no tools at all
+    labels = {"mac": "Mac 1", "mac2": "Mac 2"}
+    for m in machines():
+        label = labels.get(m["id"], m["id"])
+        maker = llama_provider if m["kind"] == "llamacpp" else ollama_provider
+        providers[m["id"]] = maker(m, label, earlier.get(m["id"]))
+    cfg["provider"] = providers
+    cfg["enabled_providers"] = sorted(providers)
+    cfg["disabled_providers"] = ["opencode"]
+    model = default_model(cfg)
+    if model:
+        cfg["model"] = model
+        cfg["small_model"] = model if model.startswith("mac") else cfg.get("small_model", model)
+    for key in ("model", "small_model"):
+        if str(cfg.get(key, "")).split("/")[0] not in providers:
+            cfg.pop(key, None)   # a machine that's gone: never let OpenCode fall back to a hosted model
+    cfg.pop("permission", None)
+    cfg["permissions"] = ith_boundary.rules()
+    cfg["instructions"] = [r for r in RULES if os.path.exists(r)]
+    cfg["mcp"] = {"home-status": {"type": "local", "command": ["/opt/ithaca/bin/ith-mcp-status"], "enabled": True}}
+    cfg.pop("share", None)
+    cfg["share"] = "disabled"
+    return cfg
+
+
+def write(cfg: dict) -> None:
+    """Writes the settings; when they changed, OpenCode's running service reloads them (questions it was waiting
+    on are cancelled, so this only happens on a real change: a new machine, new rules)."""
+    try:
+        with open(PATH, encoding="utf-8") as fh:
+            changed = json.load(fh) != cfg
+    except (OSError, ValueError):
+        changed = True
+    os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    tmp = PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PATH)
+    if changed and os.environ.get("ITHACA_AGENT_SERVICE", "on") != "off":
+        try:
+            import ith_agent
+            if ith_agent.up():
+                ith_agent.api("POST", "/api/location/reload", timeout=60)
+        except Exception:  # noqa: BLE001 - no service yet: it reads the file when it starts
+            pass
+
+
+def add_machine(kind: str, url: str) -> str:
+    """Remembers a machine Command Center sent a task to and returns its provider id."""
+    url = url.rstrip("/")
+    known = provider_for(url, kind)
+    if known:
+        return known
+    path = os.path.join(CONF, "machines.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            extra = json.load(fh)
+    except (OSError, ValueError):
+        extra = []
+    extra = [m for m in extra if isinstance(m, dict)] if isinstance(extra, list) else []
+    mid = ("llama-" if kind == "llamacpp" else "ollama-") + hashlib.sha256(url.encode()).hexdigest()[:8]
+    extra.append({"id": mid, "kind": kind, "url": url})
+    os.makedirs(CONF, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(extra, fh, indent=2)
+    os.replace(tmp, path)
+    return mid
+
+
+def main(argv: list[str]) -> int:
+    # One writer at a time: a run that waits on a sleeping Mac must not overwrite a machine a task just added.
+    os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    with open(PATH + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _main(argv)
+
+
+def _main(argv: list[str]) -> int:
+    provider = ""
+    if argv[:1] == ["--provider"]:
+        if len(argv) != 3 or argv[1] not in ("llamacpp", "ollama") or not URL.match(argv[2]):
+            return 2
+        provider = add_machine(argv[1], argv[2])
+    try:
+        with open(PATH, encoding="utf-8") as fh:
+            current = json.load(fh)
+    except (OSError, ValueError):
+        current = {}
+    cfg = build(current)
+    if provider:
+        write(cfg)
+        print(provider)
+        return 0
+    if "--print" in argv:
+        print(json.dumps(cfg, indent=2))
+        return 0
+    write(cfg)
+    print(f"Agent settings written: model {cfg.get('model') or '(none yet)'}, machines {', '.join(cfg['enabled_providers'])}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

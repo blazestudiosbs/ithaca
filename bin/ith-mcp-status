@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A tiny read-only MCP server for Claude Code: one tool, home_status, that returns the status feed's details
+"""A tiny read-only MCP server for the agent (OpenCode): one tool, home_status, that returns the status feed's details
 (ITHACA_STATUS_URL; see ith-status). Speaks MCP over stdio (JSON-RPC, one message per line). It can only read."""
 import json
 import subprocess

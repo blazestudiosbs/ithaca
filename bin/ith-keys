@@ -21,10 +21,8 @@ always
 printf '#[fg=%s]│  ' "$ITH_LINE"
 # Agent tabs always show their agent's keys (after a restart the agent runs under a small launcher, so the
 # program in front can read as "bash"); other tabs go by the program in front.
-case "$group" in claude) cmd=claude ;; local) cmd=opencode ;; ask) cmd=ith-ask ;; blackhat) cmd=ith-blackhat ;; home) cmd=ith-home ;; esac
+case "$group" in agent|task|local) cmd=opencode ;; ask) cmd=ith-ask ;; blackhat) cmd=ith-blackhat ;; home) cmd=ith-home ;; esac
 case "$cmd" in
-  claude|node)
-    key Esc "$ITH_ACCENT2" stop; key "Shift Tab" "$ITH_ACCENT2" "auto-accept"; key /resume "$ITH_ACCENT2" "old chats"; key "Alt L" "$ITH_ACCENT2" checklist; key "?" "$ITH_ACCENT2" help ;;
   opencode)
     key Tab "$ITH_ACCENT2" "build/plan"; key Esc "$ITH_ACCENT2" stop; key /sessions "$ITH_ACCENT2" "old chats"; key /models "$ITH_ACCENT2" model ;;
   sidecar)
@@ -32,7 +30,7 @@ case "$cmd" in
   abtop)
     key "↑ ↓" "$ITH_ACCENT2" select; key Enter "$ITH_ACCENT2" "jump to it"; key x "$ITH_ACCENT2" stop; key X "$ITH_ACCENT2" "free ports" ;;
   ith-ask)
-    key Enter "$ITH_ACCENT2" ask; key "/claude …" "$ITH_ACCENT2" "ask Claude"; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
+    key Enter "$ITH_ACCENT2" ask; key /new "$ITH_ACCENT2" "new chat"; key "Ctrl C" "$ITH_ACCENT2" stop ;;
   ith-blackhat)
     key Tab "$ITH_ACCENT2" "chat/tasks/live/links"; key "/big …" "$ITH_ACCENT2" "sub-agents"; key /merge "$ITH_ACCENT2" "bring in"; key /done "$ITH_ACCENT2" "GPU back"; key Esc "$ITH_ACCENT2" stop ;;
   ith-home)

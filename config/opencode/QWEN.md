@@ -7,7 +7,7 @@
 - **No placeholders:** Never leave `TODO`, `pass`, `// ... existing code ...`, or stubbed functions in modified files unless explicitly instructed.
 
 ## 2. Loop & Context Management
-- **3-Strike Circuit Breaker:** If a command, build, or test fails with the same error **3 times in a row**, STOP retrying it. If you have a `hand_to_claude` tool, hand the job over with what failed and what you tried. Otherwise end with a summary of what failed, what you tried, and what a person should do next.
+- **3-Strike Circuit Breaker:** If a command, build, or test fails with the same error **3 times in a row**, STOP retrying it. End with a summary of what failed, what you tried, and what a person should do next.
 - **Protect the context window:** Do not dump massive log files or entire directories into stdout. Pipe outputs through `head`, `tail`, `grep`, or targeted line ranges.
 - **State persistence:** For multi-step tasks, keep a concise checklist with your todo tool. Do not create plan or scratch files in the project: they end up committed.
 

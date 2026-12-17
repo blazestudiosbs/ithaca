@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # The project picker (Alt+P): every folder in your projects folder, with its branch, uncommitted changes,
 # what's running there and when it was last worked on. Type to filter.
-#   Enter   open in the tab you came from (Claude unless you came from Local AI)
-#   Ctrl+L  open in Local AI       Ctrl+O  open in Claude       Ctrl+S  show it in Sidecar
+#   Enter   open in the tab you came from (Coding unless you came from Local AI)
+#   Ctrl+L  open in Local AI       Ctrl+O  open in Coding       Ctrl+S  show it in Sidecar
 set -uo pipefail
 . /opt/ithaca/bin/ith-lib
 ith_load_theme
-default="${1:-claude}"; case "$default" in claude|local) ;; *) default=claude ;; esac
-ith_coding_only && default=claude
+default="${1:-agent}"; case "$default" in agent|local) ;; *) default=agent ;; esac
+ith_coding_only && default=agent
 
 declare -A running
 while IFS='|' read -r _ group proj _ _; do
-  case "$group" in claude) running[$proj]+="● Claude ";; local) running[$proj]+="● Local ";; esac
+  case "$group" in agent) running[$proj]+="● Coding ";; local) running[$proj]+="● Local ";; esac
 done < <(ith_windows)
 
 # Pad by characters, not bytes, so columns with symbols (●, ⎇) stay lined up.
@@ -32,7 +32,7 @@ list() {
   done | sort -rn | cut -f2-
 }
 
-header="Enter: open in $([ "$default" = local ] && echo 'Local AI' || echo Claude) · Ctrl+O: Claude · Ctrl+L: Local AI · Ctrl+S: Sidecar · Esc: close"
+header="Enter: open in $([ "$default" = local ] && echo 'Local AI' || echo Coding) · Ctrl+O: Coding · Ctrl+L: Local AI · Ctrl+S: Sidecar · Esc: close"
 ith_coding_only && header="Enter: open in Coding · Esc: close"
 out="$(list | fzf --ansi --delimiter='\t' --with-nth=2 --no-sort --reverse --border=none \
   --header="$header" \
@@ -41,7 +41,7 @@ out="$(list | fzf --ansi --delimiter='\t' --with-nth=2 --no-sort --reverse --bor
 key="$(head -1 <<<"$out")"; proj="$(sed -n 2p <<<"$out" | cut -f1)"
 [ -n "$proj" ] || exit 0
 case "$key" in
-  ctrl-l) target=local ;; ctrl-o) target=claude ;; ctrl-s) target=sidecar ;; *) target="$default" ;;
+  ctrl-l) target=local ;; ctrl-o) target=agent ;; ctrl-s) target=sidecar ;; *) target="$default" ;;
 esac
-ith_coding_only && target=claude
+ith_coding_only && target=agent
 exec /opt/ithaca/bin/ith-go open "$target" "$proj"

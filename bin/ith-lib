@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared helpers for the ithaca scripts. Sourced, not run.
 #
-# Windows carry two tmux options: @ith_group (claude, local, sidecar, agents, shell, ask, blackhat) and, for agents, @ith_proj
+# Windows carry two tmux options: @ith_group (agent, local, sidecar, agents, shell, ask, blackhat) and, for agents, @ith_proj
 # (the project folder's name). Tabs in the top bar are groups; the chips under them are the windows in a group.
 
 # Settings from the container's environment (SSH sessions start without them).
@@ -13,6 +13,13 @@ ITH_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ithaca"
 ITH_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ithaca"
 ITH_PROJECTS="${ITHACA_PROJECTS:-$HOME/projects}"
 mkdir -p "$ITH_STATE" "$ITH_CONF" 2>/dev/null || true
+# The owner's default home model for new agent windows (ith-home-model). Coding-task windows carry their own machine
+# in their OpenCode session and are left alone.
+if [ -z "${ITHACA_TASK:-}" ] && [ -s "$ITH_CONF/home-model" ]; then
+  read -r _ith_url _ < "$ITH_CONF/home-model"
+  case "$_ith_url" in http://*|https://*) ITHACA_MODEL_URL="$_ith_url"; export ITHACA_MODEL_URL ;; esac
+  unset _ith_url
+fi
 
 # The theme: the one you picked (Alt+K → Change the colour theme), else your dashboard's from the status feed
 # (mapped to the nearest of Ithaca's themes), else ITHACA_THEME.
@@ -41,12 +48,12 @@ ith_windows() {
 ith_state_file() { printf '%s/%s__%s.state' "$ITH_STATE" "$1" "$(printf '%s' "$2" | tr '/:' '__')"; }
 
 # working | waiting | idle, for one agent window (group, project, last activity).
-# Claude reports through its hooks; Local AI has no hooks, so fresh screen output counts as working.
+# The agent's state comes from OpenCode (ith-agent-watch writes it); Local AI has none, so fresh screen output counts as working.
 ith_state() {
   local group="$1" proj="$2" activity="${3:-0}" f
   case "$group" in
-    claude)
-      f="$(ith_state_file claude "$proj")"
+    agent)
+      f="$(ith_state_file agent "$proj")"
       if [ -f "$f" ]; then cat "$f"; else echo idle; fi ;;
     local)
       if [ $(( $(date +%s) - ${activity:-0} )) -lt 6 ]; then echo working; else echo idle; fi ;;
@@ -80,7 +87,7 @@ ith_worktree() { # project agent -> the folder the agent should work in (creates
   echo "$wt"
 }
 
-# The home model the Claude tab's router uses: a llama-server (ITHACA_MODEL_URL, its key in /etc/ithaca/model_key)
+# The home model new agent windows use: a llama-server (ITHACA_MODEL_URL, its key in /etc/ithaca/model_key)
 # when set, else Ollama (ITHACA_OLLAMA_URL).
 ith_home_model_url() { local u="${ITHACA_MODEL_URL:-${ITHACA_OLLAMA_URL:-}}"; echo "${u%/}"; }
 # Whether it answers (llama-server's /health with its key, or Ollama's model list). The key goes in from a file
@@ -96,9 +103,6 @@ ith_home_model_up() {
   fi
   curl -s -m 4 -o /dev/null "$url/api/tags"
 }
-# The router's port: the llama-server gets its own (8767), so it never shares a router with the laptop's tasks (8765).
-ith_router_port() { echo "${ITHACA_ROUTER_PORT:-$( [ -n "${ITHACA_MODEL_URL:-}" ] && echo 8767 || echo 8765)}"; }
-
 # Home models: whether they answer, checked at most every 30 s in the background.
 ith_models_state() {
   [ -n "$(ith_home_model_url)" ] || { echo none; return; }
@@ -110,13 +114,12 @@ ith_models_state() {
   cat "$f" 2>/dev/null || echo down
 }
 
-# One tab (ITHACA_TABS=coding): only Coding, which is the Claude tab (its windows keep the group "claude", so hooks,
-# ith-answer and Command Center's tasks match them as before), plus a home window to pick a project from.
+# One tab (ITHACA_TABS=coding): only Coding, which is the agent tab, plus a home window to pick a project from.
 # ITHACA_SHELL=on lets the menu open a shell for emergencies; otherwise there is none.
 ith_coding_only() { [ "${ITHACA_TABS:-}" = coding ]; }
 ith_tab_on() {
   ith_coding_only || return 0
-  case "${1:-}" in claude|home) return 0 ;; shell) [ "${ITHACA_SHELL:-off}" = on ] ;; *) return 1 ;; esac
+  case "${1:-}" in agent|home) return 0 ;; shell) [ "${ITHACA_SHELL:-off}" = on ] ;; *) return 1 ;; esac
 }
 
 ith_refresh() {

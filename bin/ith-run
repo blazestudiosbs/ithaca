@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Starts an agent in the current folder.  ith-run <claude|local|task> [restore]  |  ith-run editor [claude options]
+# Starts an agent in the current folder.  ith-run <agent|local|task> [restore]  |  ith-run editor [opencode acp options]
 # After a restart ("restore") it continues the last conversation in that project, or starts a new one.
 # Local AI waits for your home models when they're offline (laptop asleep), instead of failing.
 # When the agent exits, its tab chip goes away.
-group="${1:-claude}"; restore="${2:-}"
-# ith-run editor [claude options]: the desktop editor's chat panel (see the "editor" case below).
+group="${1:-agent}"; restore="${2:-}"
+# ith-run editor [options]: the desktop editor's chat panel (see the "editor" case below).
 editor_args=(); if [ "$group" = editor ]; then shift; editor_args=("$@"); restore=""; fi
 . /opt/ithaca/bin/ith-lib
 export PATH="$HOME/.local/bin:/opt/ithaca/bin:$PATH"
@@ -18,110 +18,45 @@ resume() {
   if [ "$code" -ne 0 ] && [ $(( $(date +%s) - t0 )) -lt 10 ]; then run "$@"; return; fi
   [ -n "$proj" ] && /opt/ithaca/bin/ith-go forget "$group" "$proj"    # you quit it
 }
-# Local-first: Claude Code's screen talks to ith-router, which answers with the home models and hands a job
-# to the real Claude (ith-handoff, your own login) only when they can't do it. Off with ITHACA_ROUTER=off,
-# and skipped when the home models aren't answering as the tab opens (then it's plain Claude, as before).
-local_first() {
-  [ "${ITHACA_ROUTER:-on}" != off ] && ith_home_model_up
-}
-# The never-hand-over switch (ith-local-only): while it's on, nothing here starts the real Claude.
-local_only() { [ -e "$ITH_CONF/local-only" ]; }
-# Local-only and the home models are down (laptop asleep): wait for them instead of opening plain Claude.
+# The agent: OpenCode on your home machines (ith-agent-config), its screen attached to the background service so
+# ith-answer and ith-agent-watch can follow and answer the same session. Each window keeps its session id
+# ($ITH_STATE/agent__<key>.session): after a restart the window reopens the same conversation.
+key="${ITHACA_KEY:-$(tmux display -p -t "${TMUX_PANE:-}" '#{@ith_key}' 2>/dev/null)}"; key="${key:-$proj}"
+session_file() { printf '%s/agent__%s.session' "$ITH_STATE" "$(printf '%s' "$1" | tr '/:' '__')"; }
+# Wait for a home model, instead of failing, when the Macs and the laptop are all asleep.
 wait_for_home_models() {
-  if [ "${ITHACA_ROUTER:-on}" = off ] || [ -z "$(ith_home_model_url)" ]; then
-    printf '\n  Local-only mode is on, but this tab has no home models to use\n  (ITHACA_MODEL_URL and ITHACA_OLLAMA_URL are empty, or ITHACA_ROUTER is off).\n  Turn it off with ith-local-only off (Alt+K: Local only) to use Claude here.\n\n  Press Enter to close.\n'
-    read -r; return 1
-  fi
-  until local_first; do
-    local_only || return 0
-    clear; printf '\n  Your home models aren'"'"'t answering at %s, and local-only mode is on,\n  so Claude isn'"'"'t started instead.\n\n  Trying again every 15 seconds. Ctrl+C closes this tab.\n' "$(ith_home_model_url)"
+  until ith_home_model_up; do
+    clear; printf '\n  Your home models aren'"'"'t answering at %s.\n  The machine running them may be asleep, off or paused for training.\n\n  Trying again every 15 seconds. Ctrl+C closes this tab.\n' "$(ith_home_model_url)"
     sleep 15
   done
 }
-routed_claude() {
-  local port; port="$(ith_router_port)"; local cfg="$HOME/.claude-local" log="$ITH_STATE/route.jsonl"
-  if ! curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/health"; then
-    ( flock -n 9 || exit 0   # one router per port (task windows may use another machine's models on their own port)
-      setsid nohup /opt/ithaca/bin/ith-router --port "$port" --log "$log" >"$ITH_STATE/router.out" 2>&1 < /dev/null &
-      for _ in $(seq 1 20); do curl -s -m 1 -o /dev/null "http://127.0.0.1:$port/health" && break; sleep 0.25; done
-    ) 9>"$ITH_STATE/router-$port.lock"
+agent() { # [new]: the window's session (made when it has none, or when asked), then OpenCode's screen on it
+  local sid="" f; f="$(session_file "$key")"
+  [ "${1:-}" = new ] || sid="$(cat "$f" 2>/dev/null)"
+  if [ -n "$sid" ] && ! /opt/ithaca/bin/ith-agent session-ok "$sid"; then sid=""; fi
+  if [ -z "$sid" ]; then
+    sid="$(/opt/ithaca/bin/ith-agent new "$PWD" "${ITHACA_TASK_PROVIDER:-}")" || { echo "  OpenCode couldn't start a session: $sid"; read -r; return 1; }
+    printf '%s\n' "$sid" > "$f"
   fi
-  # Its own settings folder (so this never touches your Claude login), sharing your hooks, commands and skills.
-  mkdir -p "$cfg"
-  for item in settings.json commands skills agents CLAUDE.md; do
-    [ -e "$HOME/.claude/$item" ] && [ ! -e "$cfg/$item" ] && ln -s "$HOME/.claude/$item" "$cfg/$item"
-  done
-  [ -s "$cfg/.claude.json" ] || echo '{"hasCompletedOnboarding": true}' > "$cfg/.claude.json"
-  # Long conversations compact themselves here too (global, so every project).
-  if command -v jq >/dev/null; then
-    local ac; ac="$(mktemp)"
-    jq '.autoCompactEnabled = true' "$cfg/.claude.json" > "$ac" 2>/dev/null && [ -s "$ac" ] && mv "$ac" "$cfg/.claude.json" || rm -f "$ac"
-  fi
-  # Folders you already trust in Claude are trusted here too (only that flag is copied).
-  if [ -s "$HOME/.claude.json" ] && command -v jq >/dev/null; then
-    local tmp; tmp="$(mktemp)"
-    jq -s '.[0] * {projects: ((.[0].projects // {}) * ((.[1].projects // {})
-             | with_entries(select(.value.hasTrustDialogAccepted == true)) | map_values({hasTrustDialogAccepted: true})))}' \
-      "$cfg/.claude.json" "$HOME/.claude.json" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && mv "$tmp" "$cfg/.claude.json" || rm -f "$tmp"
-  fi
-  local mcp="$ITH_STATE/handoff-mcp.json"
-  printf '{"mcpServers":{"handoff":{"command":"/opt/ithaca/bin/ith-handoff","env":{"ITHACA_ROUTE_LOG":"%s"}},"checklist":{"command":"/opt/ithaca/bin/ith-checklist","args":["serve"]}}}\n' "$log" > "$mcp"
-  CLAUDE_CONFIG_DIR="$cfg" ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_API_KEY= \
-  ANTHROPIC_MODEL=local-main ANTHROPIC_SMALL_FAST_MODEL=local-small ANTHROPIC_DEFAULT_HAIKU_MODEL=local-small \
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 MCP_TOOL_TIMEOUT=1900000 ENABLE_TOOL_SEARCH=false \
-    claude --strict-mcp-config --mcp-config "$mcp" --append-system-prompt "$(cat /opt/ithaca/config/claude/local-first.md /opt/ithaca/config/claude/ithaca.md)" \
-      --allowedTools "mcp__handoff__hand_to_claude,mcp__checklist__checklist${ITHACA_EXTRA_ALLOWED:+,$ITHACA_EXTRA_ALLOWED}" --disallowedTools "WebSearch,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,Monitor,ScheduleWakeup,SendMessage,Workflow,ListAgents,ReportFindings,NotebookEdit" "$@"
-}
-# The real Claude (your own login): Ithaca's checklist tool and house rules added, nothing else changed.
-plain_claude() {
-  local mcp="$ITH_STATE/checklist-mcp.json"
-  mkdir -p "$ITH_STATE"
-  printf '{"mcpServers":{"checklist":{"command":"/opt/ithaca/bin/ith-checklist","args":["serve"]}}}\n' > "$mcp"
-  claude --mcp-config "$mcp" --allowedTools mcp__checklist__checklist \
-    --append-system-prompt "$(cat /opt/ithaca/config/claude/ithaca.md)" "$@"
+  opencode -s "$sid" "$PWD"
 }
 case "$group" in
-  claude)
-    command -v claude >/dev/null || { echo "Claude Code isn't installed yet. Restart the workspace or run: curl -fsSL https://claude.ai/install.sh | bash"; read -r; exit 1; }
-    if local_only && ! local_first; then wait_for_home_models || exit 0; fi
-    if local_first; then agent=routed_claude; else agent=plain_claude; fi
-    if [ "$restore" = restore ]; then resume "$agent"; else run "$agent"; fi ;;
+  agent)
+    command -v opencode >/dev/null || { echo "OpenCode isn't installed in the workspace."; read -r; exit 1; }
+    wait_for_home_models
+    ith-agent-config >/dev/null 2>&1   # pick up a model change since the last start
+    run agent ;;
   task)
-    # A coding task from Command Center, in its own copy of the project. Command Center picked the machine:
-    # home models (ITHACA_OLLAMA_URL / ITHACA_ROUTER_PORT set for that machine) or the real Claude
-    # (ITHACA_ROUTER=off, ITHACA_TASK_MODEL). When Claude exits, the window closes.
-    command -v claude >/dev/null || { echo "Claude Code isn't installed yet."; read -r; exit 1; }
-    # Auto mode's safety check can't pass through the local router, so a task on home models works in accept-edits
-    # mode in its own copy: edits go ahead, and so do the usual test and build commands and Ariadne's tunnel (its key
-    # only reaches the breakdown's device, and anything that changes it waits for your Approve); anything else asks you.
-    if local_only && ! local_first; then
-      printf '\n  Local-only mode is on, so this task won'"'"'t run on Claude%s.\n  Turn it off with ith-local-only off, or close this task and start it again when the laptop is awake.\n' \
-        "$( [ -n "$(ith_home_model_url)" ] && [ "${ITHACA_ROUTER:-on}" != off ] && echo " while the home models are asleep")"
-      read -r; exit 0
-    fi
-    if local_first; then
-      ITHACA_EXTRA_ALLOWED="Bash(python3 -m unittest:*),Bash(python -m unittest:*),Bash(python3 -m pytest:*),Bash(python -m pytest:*),Bash(pytest:*),Bash(npm test:*),Bash(npm run test:*),Bash(npm run build:*),Bash(npm run lint:*),Bash(python3 test_*),Bash(python test_*),Bash(node --test:*),Bash(go test:*),Bash(cargo test:*),Bash(cargo build:*),Bash(python3 tools/tunnel.py:*),Bash(python tools/tunnel.py:*),Bash(tools/tunnel.py:*)" \
-        routed_claude --permission-mode acceptEdits
-    elif [ -n "${ITHACA_TASK_MODEL:-}" ]; then plain_claude --model "$ITHACA_TASK_MODEL"
-    else plain_claude; fi ;;
+    # A coding task from Command Center, in its own copy of the project. ith-answer made its session and sent the
+    # task; this window shows it. When you quit, the window closes.
+    command -v opencode >/dev/null || { echo "OpenCode isn't installed in the workspace."; read -r; exit 1; }
+    agent ;;
   editor)
     # The desktop editor's chat panel (started by ith-editor chat, in the project's own folder so the files you
-    # have open are the ones the agent edits). The same agent as the Claude tab, without a screen: it speaks
-    # Claude Code's JSON stream on stdin/stdout, and the editor answers its permission questions. The first line
-    # says which agent is answering. Local-only is respected: no home models, no agent.
-    editor_note() { printf '{"type":"ithaca","event":"%s","message":"%s"}\n' "$1" "$2"; }
-    command -v claude >/dev/null || { editor_note error "Claude Code isn't installed in the workspace yet."; exit 3; }
-    headless=(-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
-              --permission-prompt-tool stdio --permission-mode acceptEdits)
-    if local_first; then
-      editor_note agent home
-      routed_claude "${headless[@]}" "${editor_args[@]}"
-    elif local_only; then
-      editor_note error "Your home models aren't answering and local-only mode is on, so the agent wasn't started."; exit 4
-    else
-      editor_note agent claude
-      plain_claude "${headless[@]}" "${editor_args[@]}"
-    fi ;;
+    # have open are the ones the agent edits): the same agent, speaking the Agent Client Protocol on stdin/stdout.
+    command -v opencode >/dev/null || { echo '{"error":"OpenCode isn'"'"'t installed in the workspace."}'; exit 3; }
+    ith-agent-config >/dev/null 2>&1
+    exec opencode acp "${editor_args[@]}" ;;
   local)
     if [ -n "${ITHACA_OLLAMA_URL:-}" ]; then
       until curl -s -m 4 -o /dev/null "${ITHACA_OLLAMA_URL%/}/api/tags"; do

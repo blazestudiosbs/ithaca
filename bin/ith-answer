@@ -1,29 +1,31 @@
 #!/usr/bin/env python3
-"""Answers Claude for you when you reply by voice through Command Center. The only command Command Center's
+"""Answers the agent for you when you reply by voice through Command Center. The only command Command Center's
 key may run (its authorized_keys line forces it), so that key can do nothing else here.
 
+The agent is OpenCode on your home machines; every window's session lives in OpenCode's background service, so
+everything here goes through its API (ith_agent), never through keystrokes.
+
 Reads one JSON request on stdin and prints one JSON result:
-  {"pane": "%3", "fingerprint": "...", "action": "choose", "key": "1"}   pick a dialog option
-  {"pane": "%3", "fingerprint": "...", "action": "escape"}               "no": cancel the dialog (Esc)
-  {"pane": "%3", "fingerprint": "...", "action": "type", "text": "..."}  type a reply into Claude's input
+  {"pane": "%3", "fingerprint": "<request id>", "action": "choose", "key": "1"}   permission: 1 = yes (this once), 2 = no
+  {"pane": "%3", "fingerprint": "...", "action": "escape"}                        "no": turn the request or question down
+  {"pane": "%3", "fingerprint": "<form id>", "action": "answer_questions", "choices": ["2"]}   pick an option per question
+  {"pane": "%3", "fingerprint": "...", "action": "type", "text": "..."}           send a reply to the agent
 Voice commands (the owner said "Vera, ...", heard it read back and said yes):
   {"action": "projects"}                               the project folders, to match a spoken name
-  {"action": "send", "project": "x", "text": "..."}    type an instruction into that project's Claude (opens it)
-  {"action": "new_project", "name": "x"}               make an empty project folder (git) and open Claude in it
-  {"action": "status", "project": "x"}                 what that project's Claude is doing
-  {"action": "open", "project": "x"}                   open Claude in that project
-  {"action": "trust", "project": "x"}                  answer Claude's folder-trust question with Yes (owner's button)
-  {"action": "board"}                                  every open Claude window: project, state and any question
+  {"action": "send", "project": "x", "text": "..."}    send an instruction to that project's agent (opens it)
+  {"action": "new_project", "name": "x"}               make an empty project folder (git) and open the agent in it
+  {"action": "status", "project": "x"}                 what that project's agent is doing
+  {"action": "open", "project": "x"}                   open the agent in that project
+  {"action": "board"}                                  every open agent window: project, state and any question
 Coding tasks (Command Center's Coding tab), each in its own copy of the project (branch ithaca/task-<id>):
   {"action": "task_start", "project": "x", "task": "<id>", "text": "...", "machine": {...},
    "images": [{"name": "shot.png", "data": "<base64>"}]}      pictures for the task (png/jpg/gif/webp, up to 6, 5 MB each)
   {"action": "task_merge", "project": "x", "task": "<id>"}    merge its work into the project, then close it
   {"action": "task_close", "project": "x", "task": "<id>", "discard": false}   close (unmerged work is kept)
-These reach only Claude windows and project folders: no shell, no raw keys, and no permission changes beyond
-answering the folder-trust question when the owner presses Trust.
-Nothing happens unless the pane is a Claude window of Ithaca and still shows exactly what you were asked about
-(the fingerprint): an answer can never land on a different question. Options that change Claude's standing
-permissions ("don't ask again") are refused.
+These reach only agent windows and project folders: no shell, no raw keys. A permission is only ever allowed once
+(never "always"), so a voice answer can't change the agent's standing rules.
+Nothing happens unless the request or question is still the one you were asked about (the fingerprint): an answer
+can never land on a different question.
 """
 import base64
 import binascii
@@ -36,6 +38,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ith_agent  # noqa: E402
 import ith_prompt  # noqa: E402
 
 MAX_TEXT = 4000
@@ -63,60 +66,53 @@ def projects() -> list[str]:
         return []
 
 
-def claude_pane(project: str):
-    """The pane of the project's Claude window, or None when it isn't open."""
-    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{pane_id}|#{@ith_group}|#{@ith_proj}"],
+def agent_pane(project: str):
+    """The pane of the project's agent window, or None when it isn't open."""
+    out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_checklist}"],
                          capture_output=True, text=True, timeout=5)
     for line in out.stdout.splitlines():
-        pane, _, rest = line.partition("|")
-        group, _, proj = rest.partition("|")
-        if group == "claude" and proj == project:
+        pane, group, proj, side = (line.split("|") + ["", "", ""])[:4]
+        if group == "agent" and proj == project and not side:
             return pane
     return None
 
 
 def _stamp(key: str, ext: str) -> int:
-    try:
-        with open(os.path.join(ith_prompt.STATE_DIR, f"claude__{key.replace('/', '_').replace(':', '_')}.{ext}")) as fh:
-            return int(fh.read().strip() or 0)
-    except (OSError, ValueError):
-        return 0
+    value = ith_agent.read_state(key, ext, "0")
+    return int(value) if value.isdigit() else 0
+
+
+def question_text(st: dict) -> str:
+    if st.get("permission"):
+        return ith_agent.describe_permission(st["permission"])
+    if st.get("form"):
+        return str(st["form"].get("title") or "The agent is asking a question.")[:300]
+    return ""
 
 
 def board() -> list[dict]:
-    """One row per open Claude window, task windows included: state, any question, when its last turn began."""
+    """One row per open agent window, task windows included: state, any question, when its last turn began."""
     out = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F",
-                          "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_task}|#{@ith_key}"],
+                          "#{pane_id}|#{@ith_group}|#{@ith_proj}|#{@ith_task}|#{@ith_key}|#{@ith_checklist}"],
                          capture_output=True, text=True, timeout=5)
+    try:
+        live = ith_agent.running()
+    except ith_agent.AgentError:
+        live = set()
     rows = []
     for line in out.stdout.splitlines():
-        pane, group, proj, task, key = (line.split("|") + ["", "", "", ""])[:5]
-        if group not in ("claude", "task") or not proj:
+        pane, group, proj, task, key, side = (line.split("|") + [""] * 6)[:6]
+        if group not in ("agent", "task") or not proj or side:
             continue
         key = key or proj
-        dialog = ith_prompt.parse(ith_prompt.capture(pane))
-        screen = "" if dialog else ith_prompt.capture(pane)
-        state = "asking" if dialog or TRUST_ASK in screen else ith_prompt.agent_state(key)
-        if state == "waiting" and at_input(screen):
-            state = "idle"   # Claude's one-minute idle notice, not something to answer
+        st = ith_agent.status(key, live)
+        state = st["state"] if st["state"] != "closed" else "idle"
         row = {"project": proj, "task": task if group == "task" else "", "state": state, "pane": pane,
-                     "question": (dialog or {}).get("question", "")[:300] or ("Asking whether to trust this folder." if TRUST_ASK in screen else ""),
-                     "turn": _stamp(key, "turn"), "started": _stamp(key, "started")}
+               "question": question_text(st), "turn": _stamp(key, "turn"), "started": _stamp(key, "started")}
         if row["task"] and TASK_ID.match(task):
             row["changed"] = task_has_changes(proj, task)
         rows.append(row)
     return rows
-
-
-def at_input(screen: str) -> bool:
-    """Claude is at its own input box (the prompt line between two rules), not showing a question."""
-    lines = [ith_prompt.clean(l) for l in screen.splitlines()]
-    lines = [l for l in lines if l.strip()]
-    tail = lines[-6:]
-    for i, line in enumerate(tail):
-        if line.startswith("❯") and not re.match(r"^❯\s*\d+\.", line) and i > 0 and ith_prompt.RULE.match(tail[i - 1]):
-            return True
-    return False
 
 
 # ---------------------------------------------------------------- coding tasks (Command Center)
@@ -141,24 +137,33 @@ def lib(*args: str) -> str:
     return subprocess.run(["bash", "-c", script, "lib", *args], capture_output=True, text=True, timeout=60).stdout.strip()
 
 
-def project_trusted(path: str) -> bool:
-    """You said yes to Claude's trust question for this folder, in plain or local-first Claude."""
-    for config in ("~/.claude.json", "~/.claude-local/.claude.json"):
-        try:
-            with open(os.path.expanduser(config), encoding="utf-8") as fh:
-                if json.load(fh).get("projects", {}).get(path, {}).get("hasTrustDialogAccepted"):
-                    return True
-        except (OSError, ValueError):
-            continue
-    return False
-
-
 def git(path: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=60)
 
 
+def machine_model(machine: dict) -> tuple[str, str]:
+    """The OpenCode model ("provider/model") for the machine Command Center picked, or ("", problem)."""
+    kind = machine.get("kind")
+    url = str(machine.get("url") or "").rstrip("/")
+    if kind not in ("llamacpp", "ollama"):
+        return "", "Ithaca only runs tasks on your home machines."
+    if not URL.match(url + "/"):
+        return "", "That machine's address isn't valid."
+    provider = subprocess.run(["/opt/ithaca/bin/ith-agent-config", "--provider", kind, url],
+                              capture_output=True, text=True, timeout=60).stdout.strip()
+    if not provider:
+        return "", "That machine isn't set up in Ithaca."
+    if kind == "llamacpp":
+        return f"{provider}/home", ""
+    model = str(machine.get("main_model") or "")
+    if not MODEL_NAME.match(model):
+        return "", "No model was named for that machine."
+    return f"{provider}/{model}", ""
+
+
 def task_start(request: dict, project: str) -> int:
-    """A task in its own copy of the project (branch ithaca/task-<id>), on the machine Command Center picked."""
+    """A task in its own copy of the project (branch ithaca/task-<id>), on the machine Command Center picked: its
+    session is made in that copy, the task is sent to it, and a window shows it."""
     task = str(request.get("task", ""))
     text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
     if not TASK_ID.match(task) or not text:
@@ -166,66 +171,37 @@ def task_start(request: dict, project: str) -> int:
     if task_window(task)[0]:
         return done(True, "It's already running.")
     main = os.path.join(PROJECTS, project)
-    if not project_trusted(main):
-        return done(False, f"Open {project} in Claude once and trust it there; then tasks can run in it.")
     folder = lib("ith_worktree", project, f"task-{task}")
     if not folder or folder == main:
         return done(False, f"{project} needs at least one commit before tasks can get their own copy.")
+    model, problem = machine_model(request.get("machine") or {})
+    if problem:
+        return done(False, problem)
     pictures, problem = save_task_images(folder, request.get("images") or [])
     if problem:
         return done(False, problem)
     if pictures:
         text = f"{text} (Pictures for this task, look at them: {', '.join(pictures)})"
-    env = ["-e", f"ITHACA_TASK={task}"]
-    machine = request.get("machine") or {}
-    if machine.get("kind") == "claude":
-        env += ["-e", "ITHACA_ROUTER=off"]
-        model = str(machine.get("model") or "")
-        if not model:   # our model picker chooses from the task itself and your limits
-            picked = subprocess.run(["/opt/ithaca/bin/ith-model-pick"], input=json.dumps({"task": text}),
-                                    capture_output=True, text=True, timeout=20).stdout.split("\n")[0].strip()
-            model = picked
-        if MODEL_NAME.match(model):
-            env += ["-e", f"ITHACA_TASK_MODEL={model}"]
-    elif machine.get("kind") == "ollama":
-        url, port = str(machine.get("url") or ""), int(machine.get("port") or 0)
-        if not URL.match(url) or not 1024 < port < 65536:
-            return done(False, "That machine's address isn't valid.")
-        # this machine's Ollama, not the llama-server the Claude tab may use
-        env += ["-e", f"ITHACA_OLLAMA_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}", "-e", "ITHACA_MODEL_URL="]
-        for name in ("main_model", "small_model"):
-            if MODEL_NAME.match(str(machine.get(name) or "")):
-                env += ["-e", f"ITHACA_{name.upper()}={machine[name]}"]
-        if str(machine.get("context") or "").isdigit():
-            env += ["-e", f"ITHACA_LOCAL_CONTEXT={machine['context']}"]
-    elif machine.get("kind") == "llamacpp":
-        # the Mac's llama-server; its key is already in /etc/ithaca/model_key
-        url, port = str(machine.get("url") or ""), int(machine.get("port") or 0)
-        if not URL.match(url) or not 1024 < port < 65536:
-            return done(False, "That machine's address isn't valid.")
-        env += ["-e", f"ITHACA_MODEL_URL={url}", "-e", f"ITHACA_ROUTER_PORT={port}"]
-    if subprocess.run(["tmux", "has-session", "-t", f"={SESSION}"], capture_output=True, timeout=5).returncode != 0:
-        # Ithaca restarted and nobody has connected yet: start the session the way connecting would
-        subprocess.run(["/opt/ithaca/bin/ith-start"], capture_output=True, timeout=60)
+    key = f"{project}~task-{task}"
+    provider, _, name = model.partition("/")
+    try:
+        sid = ith_agent.create_session(os.path.realpath(folder), {"providerID": provider, "id": name})
+    except ith_agent.AgentError as exc:
+        return done(False, f"OpenCode couldn't start the task: {exc}")
+    ith_agent.write_state(key, "session", sid)
+    ensure_session()
     win = subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
-                          "-c", folder, *env, "/opt/ithaca/bin/ith-run task"], capture_output=True, text=True, timeout=10).stdout.strip()
+                          "-c", folder, "-e", f"ITHACA_TASK={task}", "-e", f"ITHACA_KEY={key}",
+                          "/opt/ithaca/bin/ith-run task"], capture_output=True, text=True, timeout=10).stdout.strip()
     if not win:
         return done(False, "Ithaca couldn't open a window for it.")
     for opt, val in (("@ith_group", "task"), ("@ith_proj", project), ("@ith_task", task),
-                     ("@ith_key", f"{project}~task-{task}"), ("@ith_dir", folder)):
+                     ("@ith_key", key), ("@ith_dir", folder)):
         subprocess.run(["tmux", "set", "-w", "-t", win, opt, val], timeout=5)
-    pane = task_window(task)[1]
-    for _ in range(60):
-        screen = ith_prompt.capture(pane, 40)
-        if TRUST_ASK in screen:      # its own copy of a project you already trust: say yes
-            trust_new_folder(pane)
-        elif ">" in screen:
-            break
-        time.sleep(0.5)
-    time.sleep(1.5)
-    keys(pane, "-l", "--", text)
-    time.sleep(0.2)
-    keys(pane, "Enter")
+    try:
+        ith_agent.prompt(sid, text)
+    except ith_agent.AgentError as exc:
+        return done(False, f"The task's window is open, but the task couldn't be sent: {exc}")
     return done(True, f"Started in its own copy of {project}.", folder=folder)
 
 
@@ -308,8 +284,8 @@ def task_finish(request: dict, project: str, merge: bool) -> int:
         return done(False, "Its copy of the project is gone, so there's nothing to merge.")
     if merge:
         # Only a live window can be working: a state left from before a restart (the window is gone) isn't.
-        if win and ith_prompt.agent_state(f"{project}~task-{task}") == "working":
-            return done(False, "Claude is still working on it.")
+        if win and ith_agent.status(f"{project}~task-{task}")["state"] in ("working", "asking"):
+            return done(False, "The agent is still working on it.")
         target = git(main, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
         if not target:
             return done(False, f"{project} isn't on a branch right now, so nothing was merged.")
@@ -337,70 +313,88 @@ def task_finish(request: dict, project: str, merge: bool) -> int:
             git(main, "branch", "-D", branch)
         else:
             return done(True, f"Closed. Its unmerged work is kept on branch {branch}.")
-    for ext in ("state", "turn", "started"):
-        try:
-            os.remove(os.path.join(ith_prompt.STATE_DIR, f"claude__{project}~task-{task}.{ext}"))
-        except OSError:
-            pass
+    ith_agent.drop_state(f"{project}~task-{task}")
     return done(True, "Merged into the project." if merge else "Closed.")
 
 
-TRUST_ASK = "Is this a project you created or one you trust"
+def ensure_session() -> None:
+    if subprocess.run(["tmux", "has-session", "-t", f"={SESSION}"], capture_output=True, timeout=5).returncode != 0:
+        # Ithaca restarted and nobody has connected yet: start the session the way connecting would
+        subprocess.run(["/opt/ithaca/bin/ith-start"], capture_output=True, timeout=60)
 
 
-def trust_new_folder(pane: str) -> None:
-    """Answers Claude's trust question with Yes: for a folder this script just made (empty, fresh git), or when
-    the owner pressed Trust for that project in Command Center."""
-    for _ in range(20):
-        screen = ith_prompt.capture(pane, 40)
-        if TRUST_ASK not in screen:
-            return
-        lines = [l.strip() for l in screen.splitlines() if l.strip()]
-        picked = next((l for l in lines if l.startswith("❯")), "")
-        if "Yes, I trust this folder" in picked:
-            keys(pane, "Enter")
-        elif "No, exit" in picked:
-            keys(pane, "Down")
-        time.sleep(0.5)
-
-
-def open_claude(project: str):
-    """Opens the project's Claude window (without switching the screen to it) and waits for Claude to start."""
-    subprocess.run(["/opt/ithaca/bin/ith-go", "open", "claude", project, "restore"], timeout=30, capture_output=True)
-    for _ in range(40):
-        pane = claude_pane(project)
-        if pane and ">" in ith_prompt.capture(pane, 30):
-            time.sleep(1.5)
+def open_agent(project: str):
+    """Opens the project's agent window (without switching the screen to it) and waits for its session."""
+    ensure_session()
+    subprocess.run(["/opt/ithaca/bin/ith-go", "open", "agent", project, "restore"], timeout=30, capture_output=True)
+    for _ in range(60):
+        pane = agent_pane(project)
+        if pane and ith_agent.session_of(project):
             return pane
         time.sleep(0.5)
-    return claude_pane(project)
+    return agent_pane(project)
 
 
-def answer_questions(pane: str, expected: str, marker: dict, request: dict) -> int:
-    """Claude's multiple-choice question: one number per question; with several, then "1" on the review screen."""
-    questions = marker.get("questions") or []
-    if marker.get("fingerprint") != expected or not questions:
-        return done(False, "That question has changed, so nothing was answered.")
-    screen = ith_prompt.capture(pane)
-    if questions[0]["question"][:60] not in screen and not any(q["question"][:60] in screen for q in questions):
-        return done(False, "That question isn't on screen any more, so nothing was answered.")
-    if request.get("action") == "escape":
-        keys(pane, "Escape")
-        return done(True, "Cancelled.")
-    if any(q.get("multi") for q in questions):
-        return done(False, "Questions where you pick several are answered on screen.")
-    choices = [str(c) for c in (request.get("choices") or [])]
-    if len(choices) != len(questions) or any(not c.isdigit() or not 1 <= int(c) <= len(q["options"]) for c, q in zip(choices, questions)):
-        return done(False, "Those answers don't fit the question.")
-    for choice in choices:
-        keys(pane, choice)
-        time.sleep(0.8)
-    if len(questions) > 1:
-        if "Submit answers" not in ith_prompt.capture(pane):
-            return done(False, "The answers didn't line up on screen; check it there.")
-        keys(pane, "1")
-    picked = ", ".join(q["options"][int(c) - 1]["label"] for c, q in zip(choices, questions))
-    return done(True, f"Answered: {picked}.")
+def window_key(pane: str) -> str:
+    out = subprocess.run(["tmux", "display", "-p", "-t", pane, "#{@ith_group}|#{@ith_proj}|#{@ith_key}"],
+                         capture_output=True, text=True, timeout=5).stdout.strip()
+    group, proj, key = (out.split("|") + ["", "", ""])[:3]
+    return (key or proj) if group in ("agent", "task") and proj else ""
+
+
+def answer(pane: str, expected: str, request: dict) -> int:
+    """A permission (choose 1/2, escape), a question (answer_questions, escape) or a reply (type) for one window."""
+    key = window_key(pane)
+    sid = ith_agent.session_of(key) if key else ""
+    if not sid:
+        return done(False, "That agent window isn't open any more.")
+    action = request.get("action")
+    try:
+        asks = {str(r.get("id")): r for r in ith_agent.permissions(sid)}
+        questions = {str(f.get("id")): f for f in ith_agent.forms(sid)}
+        if action == "type":
+            if asks or questions:
+                return done(False, "The agent is asking something first, so nothing was sent.")
+            if sid in ith_agent.running():
+                return done(False, "The agent is busy again, so nothing was sent.")
+            text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
+            if not text:
+                return done(False, "There was nothing to send.")
+            ith_agent.prompt(sid, text)
+            return done(True, "Sent.")
+        if expected in asks:
+            if action == "escape" or (action == "choose" and str(request.get("key")) == "2"):
+                ith_agent.reply_permission(sid, expected, False)
+                return done(True, "Turned down.")
+            if action == "choose" and str(request.get("key")) == "1":
+                ith_agent.reply_permission(sid, expected, True)
+                return done(True, "Allowed, this once.")
+            return done(False, "That answer doesn't fit the question.")
+        if expected in questions:
+            form = questions[expected]
+            if action == "escape":
+                ith_agent.cancel_form(sid, expected)
+                return done(True, "Cancelled.")
+            fields = [f for f in (form.get("fields") or []) if isinstance(f, dict) and not f.get("hidden")]
+            if any(f.get("type") == "multiselect" for f in fields):
+                return done(False, "Questions where you pick several are answered on screen.")
+            choices = [str(c) for c in (request.get("choices") or [])]
+            if action != "answer_questions" or len(choices) != len(fields):
+                return done(False, "Those answers don't fit the question.")
+            reply, picked = {}, []
+            for choice, field in zip(choices, fields):
+                options = field.get("options") or ([{"value": True, "label": "Yes"}, {"value": False, "label": "No"}]
+                                                   if field.get("type") == "boolean" else [])
+                if not choice.isdigit() or not 1 <= int(choice) <= len(options):
+                    return done(False, "Those answers don't fit the question.")
+                option = options[int(choice) - 1]
+                reply[str(field.get("key"))] = option.get("value")
+                picked.append(str(option.get("label", "")))
+            ith_agent.reply_form(sid, expected, reply)
+            return done(True, f"Answered: {', '.join(picked)}.")
+    except ith_agent.AgentError as exc:
+        return done(False, f"OpenCode didn't take the answer: {exc}")
+    return done(False, "That question has changed, so nothing was answered.")
 
 
 def voice_command(request: dict) -> int:
@@ -425,68 +419,38 @@ def voice_command(request: dict) -> int:
             return done(False, f"There's already a project called {name}.")
         os.makedirs(path)
         subprocess.run(["git", "init", "-q", path], timeout=20, check=False)
-        subprocess.run(["/opt/ithaca/bin/ith-go", "open", "claude", name, "restore"], timeout=30, capture_output=True)
-        for _ in range(40):
-            pane = claude_pane(name)
-            if pane and TRUST_ASK in ith_prompt.capture(pane, 40):
-                trust_new_folder(pane)
-                break
-            if pane and ">" in ith_prompt.capture(pane, 30):
-                break
-            time.sleep(0.5)
-        pane = open_claude(name)
-        return done(bool(pane), f"Started {name} with Claude open in it." if pane else f"Made {name}, but Claude didn't open.")
+        pane = open_agent(name)
+        return done(bool(pane), f"Started {name} with the agent open in it." if pane else f"Made {name}, but the agent didn't open.")
     project = str(request.get("project", ""))
     if project not in projects():
         return done(False, "There's no project by that name.")
-    if action == "trust":   # the owner pressed Trust in Command Center (a phone has no arrow keys for the dialog)
-        if project_trusted(os.path.join(PROJECTS, project)):
-            return done(True, f"Claude already trusts {project}.")
-        if not claude_pane(project):
-            subprocess.run(["/opt/ithaca/bin/ith-go", "open", "claude", project, "restore"], timeout=30, capture_output=True)
-        for _ in range(40):
-            pane = claude_pane(project)
-            if pane and TRUST_ASK in ith_prompt.capture(pane, 40):
-                trust_new_folder(pane)
-                break
-            time.sleep(0.5)
-        for _ in range(10):
-            if project_trusted(os.path.join(PROJECTS, project)):
-                return done(True, f"Claude now trusts {project}.")
-            time.sleep(0.5)
-        return done(False, f"Claude didn't ask about {project}, or didn't save the answer. Open it and check.")
+    if action == "trust":   # Claude asked whether to trust a folder; OpenCode doesn't
+        return done(True, f"Nothing to trust: the agent works in {project} without asking.")
     if action == "open":
-        pane = claude_pane(project) or open_claude(project)
-        return done(bool(pane), f"Claude is open in {project}." if pane else f"Claude wouldn't open in {project}.")
+        pane = agent_pane(project) or open_agent(project)
+        return done(bool(pane), f"The agent is open in {project}." if pane else f"The agent wouldn't open in {project}.")
     if action == "status":
-        pane = claude_pane(project)
-        if not pane:
-            return done(True, f"Claude isn't open in {project}.", state="closed")
-        dialog = ith_prompt.parse(ith_prompt.capture(pane))
-        state = "asking" if dialog else ith_prompt.agent_state(project)
-        return done(True, "", state=state, question=(dialog or {}).get("question", ""))
+        if not agent_pane(project):
+            return done(True, f"The agent isn't open in {project}.", state="closed")
+        st = ith_agent.status(project)
+        return done(True, "", state=st["state"], question=question_text(st))
     if action == "send":
         text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
         if not text:
             return done(False, "There was nothing to send.")
-        pane = claude_pane(project) or open_claude(project)
-        if not pane:
-            return done(False, f"Claude wouldn't open in {project}.")
-        screen = ith_prompt.capture(pane)
-        if TRUST_ASK in screen:
-            return done(False, f"Claude in {project} is asking whether you trust this folder. Open it and answer, then it starts.")
-        if ith_prompt.parse(screen):
-            return done(False, f"Claude in {project} is waiting on a question first, so nothing was sent.")
-        busy = ith_prompt.agent_state(project) == "working"
-        keys(pane, "-l", "--", text)
-        time.sleep(0.2)
-        keys(pane, "Enter")
-        return done(True, f"Sent to Claude in {project}." + (" It was busy, so it's queued." if busy else ""))
+        pane = agent_pane(project) or open_agent(project)
+        sid = ith_agent.session_of(project)
+        if not pane or not sid:
+            return done(False, f"The agent wouldn't open in {project}.")
+        st = ith_agent.status(project)
+        if st["state"] == "asking":
+            return done(False, f"The agent in {project} is waiting on a question first, so nothing was sent.")
+        try:
+            ith_agent.prompt(sid, text)
+        except ith_agent.AgentError as exc:
+            return done(False, f"OpenCode didn't take it: {exc}")
+        return done(True, f"Sent to the agent in {project}." + (" It was busy, so it's queued." if st["state"] == "working" else ""))
     return done(False, "Unknown command.")
-
-
-def keys(pane: str, *args: str) -> None:
-    subprocess.run(["tmux", "send-keys", "-t", pane, *args], check=True, timeout=5)
 
 
 def main() -> int:
@@ -501,48 +465,12 @@ def main() -> int:
         return done(False, "The request wasn't readable.")
     if request.get("action") in ("projects", "send", "new_project", "status", "open", "trust", "board", "task_start", "task_merge", "task_close"):
         return voice_command(request)
-    pane, expected, action = str(request.get("pane", "")), str(request.get("fingerprint", "")), request.get("action")
-    window = ith_prompt.pane_window(pane)
-    if not window or window[0] != "claude":
-        return done(False, "That Claude window isn't open any more.")
-    marker = ith_prompt.read_marker(pane)
-    if marker and marker.get("kind") == "question" and action in ("answer_questions", "escape"):
-        return answer_questions(pane, expected, marker, request)
-    dialog = ith_prompt.parse(ith_prompt.capture(pane))
-
-    if action in ("choose", "escape"):
-        if not dialog or ith_prompt.fingerprint(dialog) != expected:
-            return done(False, "The question on screen has changed, so nothing was answered.")
-        if action == "escape":
-            keys(pane, "Escape")
-            return done(True, "Cancelled.")
-        option = next((o for o in dialog["options"] if o["key"] == str(request.get("key", ""))), None)
-        if not option:
-            return done(False, "That option isn't on screen.")
-        if ith_prompt.STANDING.search(option["label"]):
-            return done(False, "Options that change Claude's permissions for good are answered on screen.")
-        keys(pane, option["key"])
-        time.sleep(0.5)
-        still = ith_prompt.parse(ith_prompt.capture(pane))
-        if still and ith_prompt.fingerprint(still) == expected:
-            keys(pane, "Enter")   # this dialog moves the pointer on a number rather than choosing at once
-        return done(True, f"Chose: {option['label']}")
-
-    if action == "type":
-        marker = ith_prompt.read_marker(pane)
-        if dialog or not marker or marker.get("fingerprint") != expected:
-            return done(False, "Claude isn't waiting for that reply any more, so nothing was typed.")
-        if ith_prompt.agent_state(window[1]) == "working":
-            return done(False, "Claude is busy again, so nothing was typed.")
-        text = " ".join(ith_prompt.CONTROL.sub(" ", str(request.get("text", ""))).split())[:MAX_TEXT]
-        if not text:
-            return done(False, "There was nothing to type.")
-        keys(pane, "-l", "--", text)
-        time.sleep(0.2)
-        keys(pane, "Enter")
-        return done(True, "Sent.")
-
-    return done(False, "Unknown answer.")
+    pane, expected = str(request.get("pane", "")), str(request.get("fingerprint", ""))
+    if not ith_prompt.PANE.match(pane) or not expected:
+        return done(False, "That agent window isn't open any more.")
+    if request.get("action") not in ("choose", "escape", "answer_questions", "type"):
+        return done(False, "Unknown answer.")
+    return answer(pane, expected, request)
 
 
 if __name__ == "__main__":

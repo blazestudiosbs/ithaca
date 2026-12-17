@@ -19,10 +19,11 @@ services:
       ITHACA_THEME: ${ITHACA_THEME:-holo}
       # Your own models for the Local AI tab and /local (an Ollama server); leave empty to skip.
       ITHACA_OLLAMA_URL: ${ITHACA_OLLAMA_URL:-}
-      # A llama.cpp llama-server for the Claude tab (e.g. a Mac running Qwen4); its key goes in data/etc/model_key.
-      # When set, the Claude tab's router uses it instead of the Ollama server above. Leave empty to skip.
+      # llama.cpp llama-servers for the Coding tab (e.g. Macs running Qwen4); their key goes in data/etc/model_key.
+      # OpenCode uses the first unless ith-home-model picks another. Leave empty to skip.
       ITHACA_MODEL_URL: ${ITHACA_MODEL_URL:-}
-      # "coding" = only the Coding tab (Claude Code on your home model, local-only); empty = every tab.
+      ITHACA_MODEL_URL_2: ${ITHACA_MODEL_URL_2:-}
+      # "coding" = only the Coding tab (OpenCode on your home models); empty = every tab.
       ITHACA_TABS: ${ITHACA_TABS:-}
       # "on" lets the menu open a shell in one-tab mode, for emergencies.
       ITHACA_SHELL: ${ITHACA_SHELL:-off}

@@ -11,7 +11,7 @@ hook="${ITHACA_SLACK_WEBHOOK:-$(cat /etc/ithaca/slack_webhook 2>/dev/null)}"
 case "$hook" in https://*) ;; *) exit 0 ;; esac
 [ -f "$ITH_CONF/pings-off" ] && [ "${1:-}" != test ] && exit 0
 host="${ITHACA_HOSTNAME_LABEL:-$(hostname)}"
-label() { [ "$1" = claude ] && echo Claude || echo "Local AI"; }
+label() { [ "$1" = local ] && echo "Local AI" || echo "The agent"; }
 case "${1:-}" in
   waiting)
     stamp="$ITH_STATE/pinged-$2-$(printf '%s' "$3" | tr '/:' '__')"
@@ -24,5 +24,6 @@ case "${1:-}" in
   test) text=":robot_face: ithaca pings are working (on $host)" ;;
   *) exit 0 ;;
 esac
-body="$(jq -cn --arg t "$text" '{text: $t}')"
+# No link or image previews: Slack would fetch anything a message names, so a ping never carries a model's text.
+body="$(jq -cn --arg t "$text" '{text: $t, unfurl_links: false, unfurl_media: false}')"
 curl -s -m 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$body" "$hook" 2>/dev/null

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Which home model server new agent windows use.   ith-home-model [status | use URL | reset]
+# Kept in ~/.config/ithaca/home-model; reset goes back to ITHACA_MODEL_URL. Open windows keep the model they
+# started with (reopen them); coding-task windows carry their own machine.
+. /opt/ithaca/bin/ith-lib
+file="$ITH_CONF/home-model"
+case "${1:-status}" in
+  status)
+    if [ -s "$file" ]; then read -r u _ < "$file"; echo "New agent windows use $u."
+    else echo "New agent windows use ${ITHACA_MODEL_URL:-${ITHACA_OLLAMA_URL:-no home model}} (Ithaca's setting)."; fi ;;
+  use)
+    url="${2%/}"
+    case "$url" in http://*|https://*) ;; *) echo "usage: ith-home-model use http(s)://host:port" >&2; exit 2 ;; esac
+    case "$url" in *[[:space:]\'\"\;\&\|\`\$]*) echo "That URL has characters it can't have." >&2; exit 2 ;; esac
+    if ! ITHACA_MODEL_URL="$url" ith_home_model_up; then echo "$url isn't answering; nothing changed." >&2; exit 1; fi
+    printf '%s\n' "$url" > "$file.tmp" && mv "$file.tmp" "$file"
+    # a server that isn't one of ITHACA_MODEL_URL / _2 yet becomes one of the agent's machines
+    /opt/ithaca/bin/ith-agent-config --provider llamacpp "$url" >/dev/null 2>&1 || /opt/ithaca/bin/ith-agent-config >/dev/null 2>&1
+    echo "New agent windows use $url. Windows already open keep theirs until reopened." ;;
+  reset) rm -f "$file"; /opt/ithaca/bin/ith-agent-config >/dev/null 2>&1
+         echo "New agent windows use Ithaca's setting again (${ITHACA_MODEL_URL:-${ITHACA_OLLAMA_URL:-none}})." ;;
+  *) echo "usage: ith-home-model [status | use URL | reset]" >&2; exit 2 ;;
+esac

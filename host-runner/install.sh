@@ -33,7 +33,7 @@ Environment=ITHACA_HOST_DIR=$shared
 ExecStart=/usr/local/bin/ith-host-runner
 TimeoutStartSec=6h
 NoNewPrivileges=yes
-# Long jobs (training, Claude fixing infrastructure) carry on in the background after the runner moves on.
+# Long jobs (training, the agent fixing infrastructure) carry on in the background after the runner moves on.
 KillMode=process
 UNIT
 
