@@ -189,9 +189,7 @@ def task_start(request: dict, project: str) -> int:
     except ith_agent.AgentError as exc:
         return done(False, f"OpenCode couldn't start the task: {exc}")
     ith_agent.write_state(key, "session", sid)
-    if subprocess.run(["tmux", "has-session", "-t", f"={SESSION}"], capture_output=True, timeout=5).returncode != 0:
-        # Ithaca restarted and nobody has connected yet: start the session the way connecting would
-        subprocess.run(["/opt/ithaca/bin/ith-start"], capture_output=True, timeout=60)
+    ensure_session()
     win = subprocess.run(["tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"={SESSION}:", "-n", f"{project}·{task[:4]}",
                           "-c", folder, "-e", f"ITHACA_TASK={task}", "-e", f"ITHACA_KEY={key}",
                           "/opt/ithaca/bin/ith-run task"], capture_output=True, text=True, timeout=10).stdout.strip()
@@ -319,8 +317,15 @@ def task_finish(request: dict, project: str, merge: bool) -> int:
     return done(True, "Merged into the project." if merge else "Closed.")
 
 
+def ensure_session() -> None:
+    if subprocess.run(["tmux", "has-session", "-t", f"={SESSION}"], capture_output=True, timeout=5).returncode != 0:
+        # Ithaca restarted and nobody has connected yet: start the session the way connecting would
+        subprocess.run(["/opt/ithaca/bin/ith-start"], capture_output=True, timeout=60)
+
+
 def open_agent(project: str):
     """Opens the project's agent window (without switching the screen to it) and waits for its session."""
+    ensure_session()
     subprocess.run(["/opt/ithaca/bin/ith-go", "open", "agent", project, "restore"], timeout=30, capture_output=True)
     for _ in range(60):
         pane = agent_pane(project)
