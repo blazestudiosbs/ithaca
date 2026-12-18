@@ -82,6 +82,32 @@ It is the Coding tab's agent with the same settings and boundary, working in the
 copy), so the files open in the editor are the ones it edits. `chat` only starts in a folder under your projects folder.
 Version 2 of `hello` means ACP; editors built for version 1 spoke Claude Code's JSON stream and need updating.
 
+## On your phone
+
+The desktop editor also runs in a browser, served from this workspace, so your phone gets the same editor: files,
+code, the agent chat on your home models and the Caporia panel. On a narrow screen it shows one thing at a time,
+with **Files**, **Code** and **Chat** buttons along the bottom; a wider browser gets the usual side bars.
+
+On the machine running Ithaca, with [Tailscale](https://tailscale.com) on it and on your phone:
+
+```sh
+ithaca phone        # or: ithaca phone ~/Downloads/ithaca-web-linux-x64.tar.gz
+```
+
+It installs the web version (with no file, the latest `web-latest` release of the editor repo, through `gh` signed
+in inside the workspace), starts it, serves it on your tailnet with HTTPS (`tailscale serve` on port 8443, so
+anything you already serve on 443 is left alone) and prints a link. Open the link once on the phone: it signs that
+browser in for a year. Then **Share → Add to Home Screen** (iPhone, Safari) or **⋮ → Add to Home screen** (Android,
+Chrome) and it opens full screen with the Ithaca icon.
+
+- The first time, Tailscale may ask for permission (`sudo tailscale set --operator=$USER`) and for HTTPS certificates
+  to be turned on in its admin console (DNS page). `ithaca phone` says so when it's needed.
+- The link is a password. Delete `data/etc/web_token` and run `ithaca exec ith-web restart` to sign every device out.
+- It's never on the internet: port 8080 listens on this machine only (`ITHACA_WEB_BIND`), and the tailnet address
+  reaches only your own devices. Everything, the chat panel included, loads from this machine.
+- Inside: `ith-web status | start | stop | restart | link | install [file]`. `ITHACA_WEB=off` never starts it.
+- It adds a few hundred MB to the container's memory; raise `ITHACA_MEMORY` if 4 GB gets tight.
+
 ## Keys
 
 Alt is Option on a Mac (turn on "Use Option as Meta key" in your terminal's settings).

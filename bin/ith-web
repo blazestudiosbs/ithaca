@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Ithaca in a browser: the editor (files, code, the agent chat, Caporia) served from this workspace, for your phone.
+#
+#   ith-web install [file]   put the web version in place: from a downloaded ithaca-web-linux-x64.tar.gz, or with no
+#                            file, the latest one from the editor repo's "web-latest" release (needs `gh auth login`)
+#   ith-web start            start it (the container does this itself on start once it's installed)
+#   ith-web stop | restart
+#   ith-web status           installed? running? which version?
+#   ith-web link             the address to open once on each device; it signs that browser in
+#
+# It listens on port 8080 inside the container; compose.yaml publishes it on ITHACA_WEB_BIND:ITHACA_WEB_PORT
+# (127.0.0.1:8080 by default), and `ithaca phone` on the host puts it on your tailnet with HTTPS
+# (tailscale serve). It is the same workspace as SSH: the agent chat runs ith-editor right here.
+# The sign-in token is /etc/ithaca/web_token (data/etc/web_token on the host): delete it and restart to sign
+# every device out.
+set -euo pipefail
+[ -f /run/ithaca/env ] && . /run/ithaca/env
+
+WEB_DIR="${ITHACA_WEB_DIR:-$HOME/.local/share/ithaca/web}"
+TOKEN_FILE="${ITHACA_WEB_TOKEN_FILE:-/etc/ithaca/web_token}"
+STATE="$HOME/.local/state/ithaca"
+PID_FILE="$STATE/web.pid"
+LOG="$STATE/web.log"
+PORT="${ITHACA_WEB_INNER_PORT:-8080}"
+REPO="${ITHACA_WEB_REPO:-blazestudiosbs/loca-editor}"
+ASSET="ithaca-web-linux-x64.tar.gz"
+SERVER="$WEB_DIR/bin/ithaca-server"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'ith-web: %s\n' "$*" >&2; exit 1; }
+
+running() { [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; }
+
+ensure_token() {
+  [ -s "$TOKEN_FILE" ] && return 0
+  # Normally made by the container on start; this covers a token deleted while it runs.
+  ( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TOKEN_FILE" ) \
+    || die "can't write $TOKEN_FILE"
+}
+
+version() { python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p.get("version","?"), p.get("commit","")[:7])' "$WEB_DIR/product.json" 2>/dev/null \
+  || sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$WEB_DIR/package.json" | head -1; }
+
+start() {
+  [ -x "$SERVER" ] || die "not installed yet. Run: ith-web install   (or from the host: ithaca phone)"
+  if running; then say "Ithaca web is already running."; return 0; fi
+  ensure_token
+  mkdir -p "$STATE"
+  local folder="$HOME/projects"; [ -d "$folder" ] || folder="$HOME"
+  # Workspace trust stays off: these are your own projects, and the agent already works in them.
+  setsid "$SERVER" --host 0.0.0.0 --port "$PORT" \
+    --connection-token-file "$TOKEN_FILE" \
+    --accept-server-license-terms --disable-workspace-trust --telemetry-level off \
+    --default-folder "$folder" \
+    > "$LOG" 2>&1 < /dev/null &
+  echo $! > "$PID_FILE"
+  for _ in $(seq 1 40); do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then say "Ithaca web is running on port $PORT."; return 0; fi
+    running || break
+    sleep 0.5
+  done
+  tail -n 20 "$LOG" >&2 || true
+  die "it didn't start (log: $LOG)"
+}
+
+stop() {
+  if running; then
+    local pid; pid="$(cat "$PID_FILE")"
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+  fi
+  rm -f "$PID_FILE"
+}
+
+install() {
+  local src="${1:-}" tmp
+  tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
+  if [ -z "$src" ]; then
+    command -v gh >/dev/null || die "no gh here. Download $ASSET from the $REPO release 'web-latest' and run: ith-web install <file>"
+    gh auth status >/dev/null 2>&1 || die "gh isn't signed in. Run 'gh auth login' (once), or pass a downloaded $ASSET."
+    say "Downloading $ASSET from $REPO (release web-latest)..."
+    gh release download web-latest --repo "$REPO" --pattern "$ASSET" --dir "$tmp" --clobber || die "download failed"
+    src="$tmp/$ASSET"
+  fi
+  [ -f "$src" ] || die "no such file: $src"
+  mkdir -p "$tmp/new"
+  tar -xzf "$src" -C "$tmp/new" || die "$src isn't a valid $ASSET"
+  # The archive holds one folder (vscode-reh-web-linux-x64); accept a flat one too.
+  local server root
+  server="$(find "$tmp/new" -maxdepth 3 -path '*/bin/ithaca-server' -type f | head -1)"
+  [ -n "$server" ] && [ -x "$server" ] || die "$src doesn't contain Ithaca's web server (bin/ithaca-server)"
+  root="$(dirname "$(dirname "$server")")"
+  local was_running=""; running && was_running=1
+  stop
+  mkdir -p "$(dirname "$WEB_DIR")"
+  rm -rf "$WEB_DIR.old"; [ -d "$WEB_DIR" ] && mv "$WEB_DIR" "$WEB_DIR.old"
+  mv "$root" "$WEB_DIR"
+  rm -rf "$WEB_DIR.old"
+  say "Installed Ithaca web $(version)."
+  if [ -n "$was_running" ] || [ "${ITHACA_WEB:-on}" != off ]; then start; fi
+}
+
+status() {
+  if [ -x "$SERVER" ]; then say "installed: $(version)"; else say "installed: no (ith-web install)"; fi
+  if running; then say "running: yes (port $PORT inside the container)"; else say "running: no"; fi
+}
+
+link() {
+  ensure_token
+  local base="${ITHACA_WEB_URL:-http://localhost:${ITHACA_WEB_PORT:-8080}}"
+  printf '%s/?tkn=%s\n' "${base%/}" "$(cat "$TOKEN_FILE")"
+}
+
+case "${1:-status}" in
+  install) shift; install "${1:-}" ;;
+  start)   start ;;
+  stop)    stop; say "Ithaca web stopped." ;;
+  restart) stop; start ;;
+  status)  status ;;
+  link)    link ;;
+  -h|--help|help) awk 'NR>1 {if (!/^#/) exit; sub(/^# ?/, ""); print}' "$0" ;;
+  *) die "unknown command '$1' (try: ith-web help)" ;;
+esac

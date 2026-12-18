@@ -74,6 +74,6 @@ RUN chmod 755 / /etc /etc/ssh /etc/ssh/sshd_config.d /usr /usr/local /usr/local/
     && chmod 755 /opt/ithaca/bin/* /usr/local/bin/ithaca-entrypoint && chmod -R a+rX /opt/ithaca \
     && sed -i "s/__USER__/${USERNAME}/" /etc/ssh/sshd_config.d/00-ithaca.conf
 
-EXPOSE 2222
+EXPOSE 2222 8080
 HEALTHCHECK --interval=60s --timeout=5s CMD bash -c '</dev/tcp/127.0.0.1/2222' || exit 1
 ENTRYPOINT ["/usr/local/bin/ithaca-entrypoint"]
