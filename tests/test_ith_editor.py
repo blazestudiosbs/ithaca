@@ -64,6 +64,21 @@ class Editor(unittest.TestCase):
         (cfg / "opencode.json").write_text('{"model": "mac/home"}')
         self.assertEqual(json.loads(self.run_editor("status")[1])["model"], "mac/home")
 
+    def test_status_lists_every_model_on_every_machine(self):
+        cfg = self.home / ".config/opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "opencode.json").write_text(json.dumps({
+            "model": "mac/home", "enabled_providers": ["mac", "mac2", "ollama"],
+            "provider": {"mac": {"name": "Mac 1", "models": {"home": {"name": "Qwen on Mac 1"}}},
+                         "mac2": {"name": "Mac 2", "models": {"home": {"name": "Qwen on Mac 2"}}},
+                         "ollama": {"name": "Laptop", "models": {"qwen3.5:9b": {"name": "qwen3.5:9b"}, "coder:7b": {}}},
+                         "old": {"name": "Gone", "models": {"x": {}}}}}))
+        self.assertEqual(json.loads(self.run_editor("status")[1])["models"], [
+            {"id": "mac/home", "name": "Qwen on Mac 1", "machine": "Mac 1"},
+            {"id": "mac2/home", "name": "Qwen on Mac 2", "machine": "Mac 2"},
+            {"id": "ollama/qwen3.5:9b", "name": "qwen3.5:9b", "machine": "Laptop"},
+            {"id": "ollama/coder:7b", "name": "coder:7b", "machine": "Laptop"}])
+
     def test_env_file_fills_in_settings(self):
         env_file = Path(self.tmp.name) / "env"
         env_file.write_text("export ITHACA_OLLAMA_URL=http://laptop:11434\nexport OTHER=no\n")
@@ -78,6 +93,9 @@ class Editor(unittest.TestCase):
             code, out = self.run_editor("chat", folder)
             self.assertEqual(code, 2, folder)
             self.assertEqual(json.loads(out)["event"], "error", folder)
+        message = json.loads(self.run_editor("chat", str(self.projects))[1])["message"]
+        self.assertIn("holds all your projects", message)
+        self.assertIn("chat with no project", message)
 
     def test_chat_refuses_other_options(self):
         for extra in (["--model", "x"], ["--resume", "abc"], ["--continue"], ["--dangerously-skip-permissions"]):
