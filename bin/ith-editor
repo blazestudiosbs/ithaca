@@ -3,10 +3,11 @@
 
   ith-editor hello                 who and where: user, projects folder, agent mode, the home model
   ith-editor projects              the project folders, with branch and uncommitted-change count
-  ith-editor status                the home model the agent uses and whether it answers
+  ith-editor status                the home model the agent uses, whether it answers, and every model it can use
   ith-editor chat <folder>         run the agent (OpenCode) in that project folder, speaking the Agent Client
                                    Protocol (ACP) on stdin/stdout (ith-run editor); sessions are made, loaded and
-                                   resumed through ACP itself. The folder must be inside the projects folder.
+                                   resumed through ACP itself. The folder is the projects folder itself (every
+                                   project in reach) or one inside it.
   ith-editor chat --scratch        the same with no project: for general questions, in the editor's own scratch
                                    folder (~/.local/state/ithaca/editor/scratch).
 
@@ -21,7 +22,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = 2   # 2: chat speaks ACP (OpenCode), no longer Claude Code's JSON stream
+VERSION = 3   # 2: chat speaks ACP (OpenCode); 3: chat also runs in the projects folder itself, and status lists models
 ITHACA_HOME = Path(os.environ.get("ITHACA_HOME", "/opt/ithaca"))
 ENV_FILE = Path(os.environ.get("ITHACA_ENV_FILE", "/run/ithaca/env"))
 
@@ -71,13 +72,35 @@ def model_up() -> bool:
         return False
 
 
-def agent_model() -> str:
+def agent_settings() -> dict:
     try:
         with open(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode" / "opencode.json",
                   encoding="utf-8") as fh:
-            return str(json.load(fh).get("model", ""))
+            cfg = json.load(fh)
+        return cfg if isinstance(cfg, dict) else {}
     except (OSError, ValueError):
-        return ""
+        return {}
+
+
+def agent_model() -> str:
+    return str(agent_settings().get("model", ""))
+
+
+def models() -> list[dict]:
+    """Every model the agent can use, on every home machine: [{id, name, machine}], id as OpenCode names it
+    (provider/model). The editor's chat offers these to choose from; ith-agent-config decides what's here."""
+    cfg = agent_settings()
+    providers = cfg.get("provider") or {}
+    enabled = cfg.get("enabled_providers") or list(providers)
+    found = []
+    for pid in enabled:
+        provider = providers.get(pid)
+        if not isinstance(provider, dict) or pid == "opencode":
+            continue
+        for mid, model in (provider.get("models") or {}).items():
+            name = model.get("name") if isinstance(model, dict) else ""
+            found.append({"id": f"{pid}/{mid}", "name": str(name or mid), "machine": str(provider.get("name") or pid)})
+    return found
 
 
 def scratch_dir() -> Path:
@@ -92,6 +115,7 @@ def status() -> dict:
         "machine": machine(),
         "server": "llama.cpp" if os.environ.get("ITHACA_MODEL_URL") else "ollama" if model_url() else "",
         "model": agent_model(),
+        "models": models(),
         "model_up": model_up() if model_url() else False,
         "scratch": str(scratch_dir()),
     }
@@ -124,7 +148,8 @@ def projects() -> list[dict]:
 
 
 def project_folder(arg: str) -> Path | None:
-    """A folder inside the projects folder (a project, or a folder within one), or None."""
+    """The projects folder itself (every project in reach, for questions across them), a project, or a folder
+    within one; None for anything else."""
     root = projects_dir().resolve()
     folder = Path(arg)
     if not folder.is_absolute():
@@ -133,9 +158,14 @@ def project_folder(arg: str) -> Path | None:
         folder = folder.resolve(strict=True)
     except OSError:
         return None
-    if not folder.is_dir() or folder == root or root not in folder.parents:
+    if not folder.is_dir() or (folder != root and root not in folder.parents):
         return None
     return folder
+
+
+def not_a_project(arg: str) -> str:
+    root = projects_dir()
+    return f"{arg} isn't one of the projects in {root}. Choose a project, or chat with no project."
 
 
 def chat(args: list[str]) -> int:
@@ -147,7 +177,7 @@ def chat(args: list[str]) -> int:
     else:
         folder = project_folder(args[0])
         if folder is None:
-            return fail("That folder isn't a project in this workspace.")
+            return fail(not_a_project(args[0]))
     if args[1:]:
         return fail("chat takes only a folder: sessions are chosen through ACP")
     os.chdir(folder)
