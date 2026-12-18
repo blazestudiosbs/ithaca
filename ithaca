@@ -73,6 +73,7 @@ _phone() {
   local published; published="$(docker port "$CONTAINER" 8080/tcp 2>/dev/null | head -1)"
   [ -n "$published" ] || { echo "Port 8080 isn't published: update compose.yaml from this checkout and run: ithaca up" >&2; exit 1; }
   local target="http://127.0.0.1:${published##*:}" url=""
+  case "$https_port" in 443|80) echo "Ithaca never takes port $https_port: that is your main address (Command Center). Pick another ITHACA_PHONE_PORT." >&2; exit 1 ;; esac
   if _tailscale version >/dev/null 2>&1; then
     # Its own HTTPS port, so a site you already serve on 443 (e.g. Command Center) is left alone.
     if ! _tailscale serve --bg --https="$https_port" "$target" >/dev/null 2>&1; then
@@ -81,6 +82,26 @@ _phone() {
       echo "If it says HTTPS is off: turn on HTTPS certificates in the Tailscale admin console (DNS page)." >&2
       exit 1
     fi
+    # Any other HTTPS port pointing at Ithaca (443 above all, your main address) is a mistake: say how to undo it.
+    local stray; stray="$(_tailscale serve status --json 2>/dev/null | python3 -c '
+import json, sys
+port, mine = sys.argv[1], sys.argv[2].split(":")[-1]
+try:
+    web = json.load(sys.stdin).get("Web") or {}
+except ValueError:
+    sys.exit()
+for hostport, conf in web.items():
+    p = hostport.rsplit(":", 1)[-1]
+    for h in (conf.get("Handlers") or {}).values():
+        proxy = (h or {}).get("Proxy") or ""
+        if p != port and proxy.rstrip("/").split(":")[-1] == mine and ("127.0.0.1" in proxy or "localhost" in proxy):
+            print(p)
+' "$https_port" "$target" 2>/dev/null | sort -u)"
+    for p in $stray; do
+      echo "Warning: HTTPS port $p of this machine's tailnet address also opens Ithaca ($target)." >&2
+      [ "$p" = 443 ] && echo "  That is your main address: Command Center (or whatever was there) is hidden behind Ithaca." >&2
+      echo "  Undo it: sudo tailscale serve --https=$p off   (then serve what belongs there again, e.g. sudo tailscale serve --bg --https=443 http://127.0.0.1:8787)" >&2
+    done
     local host; host="$(_tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)"
     [ -n "$host" ] && url="https://$host:$https_port"
   else
