@@ -94,6 +94,21 @@ class Editor(unittest.TestCase):
         env = {"ITHACA_HOME": str(fake_home)}
         self.assertEqual(self.run_editor("chat", "alpha/src", env=env), (0, f"{(self.projects / 'alpha' / 'src').resolve()}|editor\n"))
 
+    def test_chat_without_a_project_runs_in_the_scratch_folder(self):
+        fake_home = Path(self.tmp.name) / "ithaca-home"
+        (fake_home / "bin").mkdir(parents=True)
+        run = fake_home / "bin" / "ith-run"
+        run.write_text('#!/bin/sh\nprintf "%s|%s\\n" "$PWD" "$*"\n')
+        run.chmod(0o755)
+        home = Path(self.tmp.name) / "editor-home"
+        home.mkdir()
+        env = {"ITHACA_HOME": str(fake_home), "HOME": str(home)}
+        scratch = (home / ".local" / "state" / "ithaca" / "editor" / "scratch").resolve()
+        self.assertEqual(self.run_editor("chat", "--scratch", env=env), (0, f"{scratch}|editor\n"))
+        self.assertEqual(json.loads(self.run_editor("status", env=env)[1])["scratch"], str(home / ".local" / "state" / "ithaca" / "editor" / "scratch"))
+        self.assertEqual(self.run_editor("chat", "--scratch", "--continue", env=env)[0], 2)
+        self.assertEqual(self.run_editor("chat", "--scratch", "--model", "x", env=env)[0], 2)
+
     def test_unknown_command_prints_usage(self):
         out = subprocess.run([str(EDITOR), "nonsense"], capture_output=True, text=True, env=self.env)
         self.assertEqual(out.returncode, 2)

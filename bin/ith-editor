@@ -7,9 +7,12 @@
   ith-editor chat <folder>         run the agent (OpenCode) in that project folder, speaking the Agent Client
                                    Protocol (ACP) on stdin/stdout (ith-run editor); sessions are made, loaded and
                                    resumed through ACP itself. The folder must be inside the projects folder.
+  ith-editor chat --scratch        the same with no project: for general questions, in the editor's own scratch
+                                   folder (~/.local/state/ithaca/editor/scratch).
 
 The editor's chat panel runs these: directly when its extension runs inside the workspace (remote editing), or
-over SSH. Nothing here changes settings, and chat only starts in a folder under the projects folder.
+over SSH. Nothing here changes settings, and chat only starts in a folder under the projects folder or in the
+scratch folder.
 """
 import json
 import os
@@ -77,6 +80,11 @@ def agent_model() -> str:
         return ""
 
 
+def scratch_dir() -> Path:
+    """Where a chat with no project works (ith-editor chat --scratch): the session's folder for the editor to name."""
+    return Path.home() / ".local" / "state" / "ithaca" / "editor" / "scratch"
+
+
 def status() -> dict:
     return {
         "agent": "opencode",
@@ -85,6 +93,7 @@ def status() -> dict:
         "server": "llama.cpp" if os.environ.get("ITHACA_MODEL_URL") else "ollama" if model_url() else "",
         "model": agent_model(),
         "model_up": model_up() if model_url() else False,
+        "scratch": str(scratch_dir()),
     }
 
 
@@ -131,10 +140,14 @@ def project_folder(arg: str) -> Path | None:
 
 def chat(args: list[str]) -> int:
     if not args:
-        return fail("chat needs a project folder")
-    folder = project_folder(args[0])
-    if folder is None:
-        return fail("That folder isn't a project in this workspace.")
+        return fail("chat needs a project folder, or --scratch")
+    if args[0] == "--scratch":
+        folder = scratch_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+    else:
+        folder = project_folder(args[0])
+        if folder is None:
+            return fail("That folder isn't a project in this workspace.")
     if args[1:]:
         return fail("chat takes only a folder: sessions are chosen through ACP")
     os.chdir(folder)
