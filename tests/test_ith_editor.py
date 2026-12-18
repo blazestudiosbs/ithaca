@@ -47,7 +47,7 @@ class Editor(unittest.TestCase):
         code, out = self.run_editor("hello", env={"ITHACA_MODEL_URL": "http://user:secret@127.0.0.1:9/"})
         self.assertEqual(code, 0)
         hello = json.loads(out)
-        self.assertEqual((hello["ithaca_editor"], hello["agent"], hello["protocol"]), (2, "opencode", "acp"))
+        self.assertEqual((hello["ithaca_editor"], hello["agent"], hello["protocol"]), (3, "opencode", "acp"))
         self.assertEqual(hello["machine"], "127.0.0.1")
         self.assertEqual(hello["server"], "llama.cpp")
         self.assertFalse(hello["model_up"])
@@ -64,6 +64,21 @@ class Editor(unittest.TestCase):
         (cfg / "opencode.json").write_text('{"model": "mac/home"}')
         self.assertEqual(json.loads(self.run_editor("status")[1])["model"], "mac/home")
 
+    def test_status_lists_every_model_on_every_machine(self):
+        cfg = self.home / ".config/opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "opencode.json").write_text(json.dumps({
+            "model": "mac/home", "enabled_providers": ["mac", "mac2", "ollama"],
+            "provider": {"mac": {"name": "Mac 1", "models": {"home": {"name": "Qwen on Mac 1"}}},
+                         "mac2": {"name": "Mac 2", "models": {"home": {"name": "Qwen on Mac 2"}}},
+                         "ollama": {"name": "Laptop", "models": {"qwen3.5:9b": {"name": "qwen3.5:9b"}, "coder:7b": {}}},
+                         "old": {"name": "Gone", "models": {"x": {}}}}}))
+        self.assertEqual(json.loads(self.run_editor("status")[1])["models"], [
+            {"id": "mac/home", "name": "Qwen on Mac 1", "machine": "Mac 1"},
+            {"id": "mac2/home", "name": "Qwen on Mac 2", "machine": "Mac 2"},
+            {"id": "ollama/qwen3.5:9b", "name": "qwen3.5:9b", "machine": "Laptop"},
+            {"id": "ollama/coder:7b", "name": "coder:7b", "machine": "Laptop"}])
+
     def test_env_file_fills_in_settings(self):
         env_file = Path(self.tmp.name) / "env"
         env_file.write_text("export ITHACA_OLLAMA_URL=http://laptop:11434\nexport OTHER=no\n")
@@ -74,10 +89,12 @@ class Editor(unittest.TestCase):
         outside = Path(self.tmp.name) / "elsewhere"
         outside.mkdir()
         (self.projects / "link").symlink_to(outside)
-        for folder in ("/etc", str(outside), str(self.projects), "link", "missing", "../elsewhere", str(self.projects / "notes.txt")):
+        for folder in ("/etc", str(outside), "link", "missing", "../elsewhere", str(self.projects / "notes.txt")):
             code, out = self.run_editor("chat", folder)
             self.assertEqual(code, 2, folder)
             self.assertEqual(json.loads(out)["event"], "error", folder)
+        message = json.loads(self.run_editor("chat", "/etc")[1])["message"]
+        self.assertIn("isn't one of the projects in", message)
 
     def test_chat_refuses_other_options(self):
         for extra in (["--model", "x"], ["--resume", "abc"], ["--continue"], ["--dangerously-skip-permissions"]):
@@ -93,6 +110,8 @@ class Editor(unittest.TestCase):
         run.chmod(0o755)
         env = {"ITHACA_HOME": str(fake_home)}
         self.assertEqual(self.run_editor("chat", "alpha/src", env=env), (0, f"{(self.projects / 'alpha' / 'src').resolve()}|editor\n"))
+        # The projects folder itself: a question about any project, with all of them in reach.
+        self.assertEqual(self.run_editor("chat", str(self.projects), env=env), (0, f"{self.projects.resolve()}|editor\n"))
 
     def test_chat_without_a_project_runs_in_the_scratch_folder(self):
         fake_home = Path(self.tmp.name) / "ithaca-home"

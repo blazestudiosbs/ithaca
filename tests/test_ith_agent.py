@@ -93,6 +93,39 @@ class Config(unittest.TestCase):
         self.config(ITHACA_MODEL_URL="")
         self.assertNotIn("model", self.written())
 
+    def test_every_home_machine_and_every_laptop_model(self):
+        # A fake Ollama on the laptop with two chat models and an embedding model.
+        import http.server
+        import threading
+
+        class Tags(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"models": [{"name": "qwen3.5:9b"}, {"name": "coder:7b"}, {"name": "nomic-embed"}]}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tags)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        laptop = f"http://127.0.0.1:{server.server_port}"
+        conf = Path(self.tmp.name) / "ithaca"
+        conf.mkdir()
+        (conf / "machines.json").write_text(json.dumps([{"id": "llama-a2f11ba8", "kind": "llamacpp",
+                                                         "url": "http://saras-macbook-air.tail1.ts.net:8781"}]))
+        self.config(ITHACA_MODEL_URL_2="http://127.0.0.1:8", ITHACA_OLLAMA_URL=laptop)
+        cfg = self.written()
+        self.assertEqual(cfg["enabled_providers"], ["llama-a2f11ba8", "mac", "mac2", "ollama"])
+        names = {pid: (p["name"], sorted(p["models"])) for pid, p in cfg["provider"].items()}
+        self.assertEqual(names, {"mac": ("Mac 1", ["home"]), "mac2": ("Mac 2", ["home"]),
+                                 "llama-a2f11ba8": ("saras-macbook-air", ["home"]),
+                                 "ollama": ("Laptop", ["coder:7b", "qwen3.5:9b"])})
+        self.assertTrue(cfg["provider"]["ollama"]["models"]["coder:7b"]["tool_call"])
+
     def test_provider_for_a_new_machine(self):
         code, out = self.config("--provider", "ollama", "http://127.0.0.1:7")
         self.assertEqual(code, 0)

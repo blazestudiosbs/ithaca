@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -72,6 +73,12 @@ def machines() -> list[dict]:
                 and all(x["url"] != url for x in out):
             out.append({"id": m["id"], "kind": m["kind"], "url": url})
     return out
+
+
+def machine_label(url: str) -> str:
+    """A machine Command Center added, named by its host (saras-macbook-air.tail….ts.net -> saras-macbook-air)."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return "" if re.fullmatch(r"[0-9.]+", host) else host.split(".")[0]
 
 
 def provider_for(url: str, kind: str) -> str:
@@ -136,11 +143,18 @@ def build(cfg: dict) -> dict:
     cfg["autoupdate"] = False
     earlier = cfg.get("provider") or {}
     providers = {k: v for k, v in earlier.items() if k == "ollama"}
+    laptop = os.environ.get("ITHACA_OLLAMA_URL", "").strip().rstrip("/")
+    if URL.match(laptop) and not (providers.get("ollama") or {}).get("models"):
+        # The laptop's Ollama is one of the machines even before ith-setup-local has run (it fills in each
+        # model's own context when it does); every model it has can be picked in the editor's chat.
+        providers["ollama"] = ollama_provider({"url": laptop}, "Laptop", earlier.get("ollama"))
+    if "ollama" in providers:
+        providers["ollama"] = {**providers["ollama"], "name": "Laptop"}
     for model in (providers.get("ollama") or {}).get("models", {}).values():
         model["tool_call"] = True   # without it OpenCode gives the model no tools at all
     labels = {"mac": "Mac 1", "mac2": "Mac 2"}
     for m in machines():
-        label = labels.get(m["id"], m["id"])
+        label = labels.get(m["id"]) or machine_label(m["url"]) or m["id"]
         maker = llama_provider if m["kind"] == "llamacpp" else ollama_provider
         providers[m["id"]] = maker(m, label, earlier.get(m["id"]))
     cfg["provider"] = providers
