@@ -13,6 +13,9 @@ services:
       # SSH. Defaults to this machine only; set ITHACA_BIND to a private address (e.g. your Tailscale IP)
       # to reach it from other devices. Never bind it to a public address.
       - "${ITHACA_BIND:-127.0.0.1}:${ITHACA_PORT:-2222}:2222"
+      # Ithaca in a browser (ith-web). This machine only by default: `ithaca phone` puts it on your tailnet with
+      # HTTPS through `tailscale serve`. Never bind it to a public address.
+      - "${ITHACA_WEB_BIND:-127.0.0.1}:${ITHACA_WEB_PORT:-8080}:8080"
     environment:
       TZ: ${TZ:-Etc/UTC}
       ITHACA_NAME: ${ITHACA_NAME:-}
@@ -38,6 +41,11 @@ services:
       # Its token goes in data/etc/events_token.
       ITHACA_EVENTS_URL: ${ITHACA_EVENTS_URL:-}
       ITHACA_VOICE_AFTER: ${ITHACA_VOICE_AFTER:-30}
+      # Ithaca in a browser: "off" never starts it; ITHACA_WEB_URL is the address ith-web link prints
+      # (e.g. https://your-server.your-tailnet.ts.net, which `ithaca phone` fills in by itself).
+      ITHACA_WEB: ${ITHACA_WEB:-on}
+      ITHACA_WEB_URL: ${ITHACA_WEB_URL:-}
+      ITHACA_WEB_PORT: ${ITHACA_WEB_PORT:-8080}
     volumes:
       - ${ITHACA_DATA:-./data}/home:/home/${ITHACA_USER:-dev}
       - ${ITHACA_PROJECTS:-./data/projects}:/home/${ITHACA_USER:-dev}/projects
