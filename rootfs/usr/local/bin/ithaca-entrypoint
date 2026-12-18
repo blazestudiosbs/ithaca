@@ -9,7 +9,9 @@ home="/home/$user"
 mkdir -p /run/ithaca
 { for v in $(compgen -e | grep -E '^(ITHACA_[A-Z0-9_]+|TZ)$' | grep -v SLACK); do printf 'export %s=%q\n' "$v" "${!v}"; done; } > /run/ithaca/env
 chmod 644 /run/ithaca/env
-for secret in slack_webhook status_token events_token; do   # private files: yours only
+# Ithaca web's sign-in token (ith-web): made once, kept in the mounted folder so your devices stay signed in.
+[ -s /etc/ithaca/web_token ] || ( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/ithaca/web_token )
+for secret in slack_webhook status_token events_token web_token; do   # private files: yours only
   [ -f "/etc/ithaca/$secret" ] && chown "$user:$user" "/etc/ithaca/$secret" && chmod 600 "/etc/ithaca/$secret"
 done
 
@@ -45,6 +47,11 @@ as_user '. /run/ithaca/env; setsid /opt/ithaca/bin/ith-agent-watch > ~/.local/st
 # conversations. Only when you have no Sidecar settings yet.
 if [ ! -f "$home/.config/sidecar/config.json" ]; then
   as_user 'mkdir -p ~/.config/sidecar && printf "%s\n" "{\"plugins\": {\"td-monitor\": {\"enabled\": false}, \"conversations\": {\"enabled\": true}}}" > ~/.config/sidecar/config.json'
+fi
+
+# Ithaca in a browser (your phone), once installed with `ith-web install` or `ithaca phone`. ITHACA_WEB=off skips it.
+if [ "${ITHACA_WEB:-on}" != off ]; then
+  as_user '. /run/ithaca/env; [ -x ~/.local/share/ithaca/web/bin/ithaca-server ] && /opt/ithaca/bin/ith-web start' >> /var/log/ithaca-setup.log 2>&1 || true
 fi
 
 exec /usr/sbin/sshd -D -e

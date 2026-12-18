@@ -11,6 +11,9 @@
 #   ithaca logs         follow the container logs
 #   ithaca stop         stop the container (files and settings are kept)
 #   ithaca exec …       run any command inside, as your user
+#   ithaca phone [file] Ithaca in your phone's browser: installs the web version (from a downloaded
+#                       ithaca-web-linux-x64.tar.gz, or the latest release with gh), starts it, puts it on
+#                       your tailnet with HTTPS (tailscale serve, port 8443) and prints the link to open once
 #
 # Rebuild and stop end the sessions inside, so they ask first (or pass --yes), and run
 # ITHACA_BUSY_CHECK first when it's set: a command that exits non-zero while work is running.
@@ -48,6 +51,53 @@ _confirm() {
   case "$answer" in y|Y|yes|YES) ;; *) echo "Cancelled."; exit 0 ;; esac
 }
 
+# Tailscale's command: on a Mac it lives inside the app unless you installed the CLI.
+_tailscale() {
+  if command -v tailscale >/dev/null 2>&1; then tailscale "$@"
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"
+  else return 127; fi
+}
+# Ithaca in a browser: install if needed, start, serve on the tailnet over HTTPS, print the sign-in link.
+_phone() {
+  local file="${1:-}" web=/opt/ithaca/bin/ith-web https_port="${ITHACA_PHONE_PORT:-8443}"
+  _ensure_up
+  if [ -n "$file" ]; then
+    [ -f "$file" ] || { echo "No such file: $file" >&2; exit 1; }
+    docker cp "$file" "$CONTAINER:/tmp/ithaca-web.tar.gz" && docker exec "$CONTAINER" chmod 644 /tmp/ithaca-web.tar.gz
+    _in "$web" install /tmp/ithaca-web.tar.gz
+    docker exec "$CONTAINER" rm -f /tmp/ithaca-web.tar.gz
+  elif ! _in "$web" status | grep -q '^installed: [0-9]'; then
+    _in "$web" install
+  fi
+  _in "$web" start
+  local published; published="$(docker port "$CONTAINER" 8080/tcp 2>/dev/null | head -1)"
+  [ -n "$published" ] || { echo "Port 8080 isn't published: update compose.yaml from this checkout and run: ithaca up" >&2; exit 1; }
+  local target="http://127.0.0.1:${published##*:}" url=""
+  if _tailscale version >/dev/null 2>&1; then
+    # Its own HTTPS port, so a site you already serve on 443 (e.g. Command Center) is left alone.
+    if ! _tailscale serve --bg --https="$https_port" "$target" >/dev/null 2>&1; then
+      echo "Tailscale needs permission once: sudo tailscale set --operator=\$USER   (then run ithaca phone again)," >&2
+      echo "or run: sudo tailscale serve --bg --https=$https_port $target" >&2
+      echo "If it says HTTPS is off: turn on HTTPS certificates in the Tailscale admin console (DNS page)." >&2
+      exit 1
+    fi
+    local host; host="$(_tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)"
+    [ -n "$host" ] && url="https://$host:$https_port"
+  else
+    echo "Tailscale isn't installed here, so only this machine can reach it ($target)." >&2
+    url="$target"
+  fi
+  local token; token="$(docker exec "$CONTAINER" cat /etc/ithaca/web_token)"
+  echo
+  echo "Open this once on your phone (it signs that browser in for a year), then Share > Add to Home Screen:"
+  echo
+  [ -n "$url" ] || url="https://YOUR-SERVER.YOUR-TAILNET.ts.net:$https_port"
+  echo "  $url/?tkn=$token"
+  echo
+  if [ -n "$url" ] && command -v qrencode >/dev/null 2>&1; then qrencode -t ansiutf8 "$url/?tkn=$token"; fi
+  echo "The link is a password: don't share it. To sign every device out, delete data/etc/web_token and run: ithaca exec ith-web restart"
+}
+
 case "${1:-open}" in
   open|"")      _ensure_up; _in /opt/ithaca/bin/ith-attach ;;
   shell)        _ensure_up; _in zsh -l ;;
@@ -61,6 +111,7 @@ case "${1:-open}" in
   rebuild)      _confirm "rebuilding" "${2:-}"; _compose build && _compose up -d ;;
   logs)         _compose logs -f --tail=100 ;;
   stop)         _confirm "stopping" "${2:-}"; docker stop "$CONTAINER" ;;
+  phone)        shift; _phone "${1:-}" ;;
   exec)         shift; [ $# -gt 0 ] || { echo "usage: ithaca exec <command> [args]" >&2; exit 2; }; _ensure_up; _in "$@" ;;
   -h|--help|help)
     awk 'NR>2 {if (!/^#/) exit; sub(/^# ?/, ""); print}' "$(readlink -f "${BASH_SOURCE[0]:-$0}")" ;;

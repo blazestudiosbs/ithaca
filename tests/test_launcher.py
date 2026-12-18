@@ -28,6 +28,7 @@ class Launcher(unittest.TestCase):
         out = subprocess.run([str(LAUNCHER), "help"], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0)
         self.assertIn("ithaca rebuild", out.stdout)
+        self.assertIn("ithaca phone", out.stdout)
         bad = subprocess.run([str(LAUNCHER), "nonsense"], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
 
