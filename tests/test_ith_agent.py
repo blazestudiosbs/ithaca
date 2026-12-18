@@ -70,6 +70,12 @@ class Config(unittest.TestCase):
         self.assertEqual(mac["options"]["baseURL"], "http://127.0.0.1:9/v1")
         self.assertEqual(mac["options"]["apiKey"], "{file:/nonexistent/key}")   # the key itself is never copied in
         self.assertTrue(mac["models"]["home"]["tool_call"])
+        # compaction summaries go to the same model with thinking off (thinking used up the summary's whole budget)
+        quick = mac["models"]["home-quick"]
+        self.assertEqual(quick["options"], {"chat_template_kwargs": {"enable_thinking": False}})
+        self.assertEqual(quick["limit"], mac["models"]["home"]["limit"])
+        self.assertEqual(cfg["agent"]["compaction"], {"model": "mac/home-quick"})
+        self.assertNotIn("options", mac["models"]["home"])   # ordinary turns keep thinking
         self.assertTrue(cfg["permissions"])
         self.assertEqual(oct((Path(self.tmp.name) / "opencode" / "opencode.json").stat().st_mode & 0o777), "0o600")
 
@@ -92,6 +98,7 @@ class Config(unittest.TestCase):
         path.write_text(json.dumps({"model": "mac/home"}))
         self.config(ITHACA_MODEL_URL="")
         self.assertNotIn("model", self.written())
+        self.assertNotIn("agent", self.written())   # no Mac: no compaction model pointing at one
 
     def test_provider_for_a_new_machine(self):
         code, out = self.config("--provider", "ollama", "http://127.0.0.1:7")
