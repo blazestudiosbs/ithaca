@@ -6,7 +6,8 @@
   ith-editor status                the home model the agent uses, whether it answers, and every model it can use
   ith-editor chat <folder>         run the agent (OpenCode) in that project folder, speaking the Agent Client
                                    Protocol (ACP) on stdin/stdout (ith-run editor); sessions are made, loaded and
-                                   resumed through ACP itself. The folder must be inside the projects folder.
+                                   resumed through ACP itself. The folder is the projects folder itself (every
+                                   project in reach) or one inside it.
   ith-editor chat --scratch        the same with no project: for general questions, in the editor's own scratch
                                    folder (~/.local/state/ithaca/editor/scratch).
 
@@ -21,7 +22,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = 2   # 2: chat speaks ACP (OpenCode), no longer Claude Code's JSON stream
+VERSION = 3   # 2: chat speaks ACP (OpenCode); 3: chat also runs in the projects folder itself, and status lists models
 ITHACA_HOME = Path(os.environ.get("ITHACA_HOME", "/opt/ithaca"))
 ENV_FILE = Path(os.environ.get("ITHACA_ENV_FILE", "/run/ithaca/env"))
 
@@ -147,7 +148,8 @@ def projects() -> list[dict]:
 
 
 def project_folder(arg: str) -> Path | None:
-    """A folder inside the projects folder (a project, or a folder within one), or None."""
+    """The projects folder itself (every project in reach, for questions across them), a project, or a folder
+    within one; None for anything else."""
     root = projects_dir().resolve()
     folder = Path(arg)
     if not folder.is_absolute():
@@ -156,20 +158,13 @@ def project_folder(arg: str) -> Path | None:
         folder = folder.resolve(strict=True)
     except OSError:
         return None
-    if not folder.is_dir() or folder == root or root not in folder.parents:
+    if not folder.is_dir() or (folder != root and root not in folder.parents):
         return None
     return folder
 
 
 def not_a_project(arg: str) -> str:
     root = projects_dir()
-    try:
-        whole = Path(arg if Path(arg).is_absolute() else root / arg).resolve() == root.resolve()
-    except OSError:
-        whole = False
-    if whole:
-        return (f"{root.name} holds all your projects; the agent works in one of them at a time. "
-                "Choose a project, or chat with no project.")
     return f"{arg} isn't one of the projects in {root}. Choose a project, or chat with no project."
 
 
