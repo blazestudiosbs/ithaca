@@ -9,7 +9,7 @@
 #   ith-web link             the address to open once on each device; it signs that browser in
 #
 # It listens on port 8080 inside the container; compose.yaml publishes it on ITHACA_WEB_BIND:ITHACA_WEB_PORT
-# (127.0.0.1:8080 by default), and `ithaca phone` on the host puts it on your tailnet with HTTPS
+# (127.0.0.1:18080 by default), and `ithaca phone` on the host puts it on your tailnet with HTTPS
 # (tailscale serve). It is the same workspace as SSH: the agent chat runs ith-editor right here.
 # The sign-in token is /etc/ithaca/web_token (data/etc/web_token on the host): delete it and restart to sign
 # every device out.
@@ -107,7 +107,7 @@ status() {
 
 link() {
   ensure_token
-  local base="${ITHACA_WEB_URL:-http://localhost:${ITHACA_WEB_PORT:-8080}}"
+  local base="${ITHACA_WEB_URL:-http://localhost:${ITHACA_WEB_PORT:-18080}}"
   printf '%s/?tkn=%s\n' "${base%/}" "$(cat "$TOKEN_FILE")"
 }
 

@@ -104,7 +104,7 @@ Chrome) and it opens full screen with the Ithaca icon.
 - The first time, Tailscale may ask for permission (`sudo tailscale set --operator=$USER`) and for HTTPS certificates
   to be turned on in its admin console (DNS page). `ithaca phone` says so when it's needed.
 - The link is a password. Delete `data/etc/web_token` and run `ithaca exec ith-web restart` to sign every device out.
-- It's never on the internet: port 8080 listens on this machine only (`ITHACA_WEB_BIND`), and the tailnet address
+- It's never on the internet: port 18080 listens on this machine only (`ITHACA_WEB_BIND`), and the tailnet address
   reaches only your own devices. Everything, the chat panel included, loads from this machine.
 - Inside: `ith-web status | start | stop | restart | link | install [file]`. `ITHACA_WEB=off` never starts it.
 - It adds a few hundred MB to the container's memory; raise `ITHACA_MEMORY` if 4 GB gets tight.
