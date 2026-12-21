@@ -26,6 +26,11 @@ services:
       # OpenCode uses the first unless ith-home-model picks another. Leave empty to skip.
       ITHACA_MODEL_URL: ${ITHACA_MODEL_URL:-}
       ITHACA_MODEL_URL_2: ${ITHACA_MODEL_URL_2:-}
+      # Optional: your own text-to-image machine, so the agent can draw pictures (ith-mcp-image), e.g. the MSI laptop's
+      # stable-diffusion.cpp sd-server running Z-Image Turbo: http://<its Tailscale address>:7861. ITHACA_IMAGE_API is
+      # "sdapi" (sd-server, Draw Things, AUTOMATIC1111) or "openai"; a key, if it wants one, goes in data/etc/image_key.
+      ITHACA_IMAGE_URL: ${ITHACA_IMAGE_URL:-}
+      ITHACA_IMAGE_API: ${ITHACA_IMAGE_API:-sdapi}
       # "coding" = only the Coding tab (OpenCode on your home models); empty = every tab.
       ITHACA_TABS: ${ITHACA_TABS:-}
       # "on" lets the menu open a shell in one-tab mode, for emergencies.

@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""A small MCP server for the agent (OpenCode): one tool, make_image, that draws a picture from a text prompt on your
+own image machine and saves it inside a project. Speaks MCP over stdio (JSON-RPC, one message per line).
+
+The machine is ITHACA_IMAGE_URL (e.g. the MSI laptop's stable-diffusion.cpp sd-server, or Draw Things on a Mac, over
+Tailscale). ITHACA_IMAGE_API says how to talk to it:
+  sdapi   (default) POST /sdapi/v1/txt2img, the AUTOMATIC1111 form that sd-server and Draw Things both answer
+  openai            POST /v1/images/generations with response_format b64_json
+A key, if the machine wants one, goes in /etc/ithaca/image_key (sent as a Bearer header, never printed).
+Nothing leaves your machines: the address must be a plain http(s) URL, and only that one machine is asked.
+
+The picture is written only inside the projects folder (ITHACA_PROJECTS, else ~/projects), never over a file that
+is there already, and never into .git or OpenCode's settings.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import ith_agent  # noqa: E402,F401 - loads the container's settings (ITHACA_IMAGE_URL) when started without them
+except Exception:  # noqa: BLE001
+    pass
+
+KEY_FILE = os.environ.get("ITHACA_IMAGE_KEY_FILE", "/etc/ithaca/image_key")
+URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?/?$")
+TIMEOUT = int(os.environ.get("ITHACA_IMAGE_TIMEOUT", "600"))   # the first picture also loads the model
+# Z-Image Turbo's own settings: few steps, no guidance. Other models work too; the agent can pass steps.
+STEPS, CFG = 8, 1.0
+FORMATS = {b"\x89PNG\r\n\x1a\n": ".png", b"\xff\xd8\xff": ".jpg", b"RIFF": ".webp"}
+STEERING = {".git", ".opencode", ".claude", ".vscode", ".idea"}
+
+TOOL = {
+    "name": "make_image",
+    "description": ("Draw a picture from a text prompt on the owner's own image machine (a local text-to-image model, "
+                    "nothing leaves home) and save it as a file in the project. Use it when asked to make, draw or "
+                    "generate an image, icon, illustration, mock-up or photo. Write the prompt in English and describe "
+                    "the subject, style, lighting and any text that must appear in the picture, in quotes. Takes "
+                    "from a few seconds to a minute or two. To look at the result, read the saved file."),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "description": "What to draw."},
+            "save_as": {"type": "string", "description": ("Where to save it: a new .png path inside the project you are "
+                                                           "working in, absolute or relative to the projects folder, "
+                                                           "e.g. /home/dev/projects/site/assets/hero.png.")},
+            "width": {"type": "integer", "minimum": 256, "maximum": 2048, "default": 1024},
+            "height": {"type": "integer", "minimum": 256, "maximum": 2048, "default": 1024},
+            "negative_prompt": {"type": "string", "description": "What to keep out of the picture (optional)."},
+            "steps": {"type": "integer", "minimum": 1, "maximum": 60, "description": f"Sampling steps (default {STEPS})."},
+            "seed": {"type": "integer", "description": "Same seed + same prompt = same picture (default: random)."},
+        },
+        "required": ["prompt", "save_as"],
+        "additionalProperties": False,
+    },
+}
+
+
+class Refused(Exception):
+    """Something the agent asked for that this tool won't do; the message goes back to it as is."""
+
+
+def projects_dir() -> Path:
+    return Path(os.environ.get("ITHACA_PROJECTS") or Path.home() / "projects").resolve()
+
+
+def target(save_as: str) -> Path:
+    """The file to write: inside the projects folder (a project in it), new, not in a folder that steers git or the
+    agent. Relative paths are taken from the projects folder."""
+    root = projects_dir()
+    raw = Path(os.path.expanduser(str(save_as).strip()))
+    if not str(save_as).strip():
+        raise Refused("Give save_as: a new .png path inside the project.")
+    path = (raw if raw.is_absolute() else root / raw).resolve()
+    if root not in path.parents or path.parent == root:
+        raise Refused(f"save_as must be inside one of the projects in {root} (e.g. {root}/<project>/images/picture.png).")
+    if any(part in STEERING for part in path.relative_to(root).parts):
+        raise Refused("save_as can't be inside .git or the agent's settings folders.")
+    if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+        path = path.with_suffix(".png")
+    if path.exists():
+        raise Refused(f"{path} is there already. Choose a new name (pictures are never written over).")
+    return path
+
+
+def size(value, default: int = 1024) -> int:
+    """256..2048, a multiple of 16 (what the models want)."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(256, min(2048, n // 16 * 16))
+
+
+def _key() -> str:
+    try:
+        with open(KEY_FILE, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def machine() -> tuple[str, str]:
+    url = os.environ.get("ITHACA_IMAGE_URL", "").strip().rstrip("/")
+    if not URL.match(url):
+        raise Refused("No image machine is set up yet (ITHACA_IMAGE_URL is empty), so no picture was made. "
+                      "Tell the owner; nothing else can draw it.")
+    api = os.environ.get("ITHACA_IMAGE_API", "sdapi").strip().lower()
+    return url, api if api in ("sdapi", "openai") else "sdapi"
+
+
+def post(url: str, body: dict) -> dict:
+    headers = {"Content-Type": "application/json"}
+    key = _key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.load(response)
+
+
+def free_gpu(base: str) -> None:
+    """When the image machine is also the laptop whose Ollama Ithaca uses (ITHACA_OLLAMA_URL), ask Ollama to let go of
+    the GPU first: it keeps its coding model loaded for hours, and an 8 GB card can't hold both. Ollama loads it
+    again by itself on its next request (about 10 s). Best effort: a failure here never stops the picture."""
+    ollama = os.environ.get("ITHACA_OLLAMA_URL", "").strip().rstrip("/")
+    if not URL.match(ollama) or urllib.parse.urlsplit(ollama).hostname != urllib.parse.urlsplit(base).hostname:
+        return
+    try:
+        with urllib.request.urlopen(ollama + "/api/ps", timeout=5) as response:
+            loaded = [m.get("name") for m in json.load(response).get("models") or [] if isinstance(m, dict)]
+        for name in loaded:
+            if name:
+                body = json.dumps({"model": name, "keep_alive": 0}).encode()
+                urllib.request.urlopen(urllib.request.Request(ollama + "/api/generate", data=body, method="POST",
+                                                              headers={"Content-Type": "application/json"}), timeout=30).close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def draw(args: dict) -> bytes:
+    """Asks the image machine for one picture and returns its bytes (PNG, JPEG or WebP)."""
+    base, api = machine()
+    free_gpu(base)
+    prompt = str(args.get("prompt", "")).strip()
+    if not prompt:
+        raise Refused("Give a prompt: what to draw.")
+    width, height = size(args.get("width")), size(args.get("height"))
+    steps = max(1, min(60, int(args.get("steps") or STEPS)))
+    seed = int(args["seed"]) if isinstance(args.get("seed"), int) else -1
+    negative = str(args.get("negative_prompt") or "")
+    if api == "openai":
+        body = {"prompt": prompt, "n": 1, "size": f"{width}x{height}", "response_format": "b64_json",
+                "steps": steps, "seed": seed, "cfg_scale": CFG}
+        if negative:
+            body["negative_prompt"] = negative
+        data = post(base + "/v1/images/generations", body)
+        images = [d.get("b64_json") for d in data.get("data") or [] if isinstance(d, dict)]
+    else:
+        body = {"prompt": prompt, "negative_prompt": negative, "width": width, "height": height, "steps": steps,
+                "cfg_scale": CFG, "seed": seed, "batch_size": 1}
+        data = post(base + "/sdapi/v1/txt2img", body)
+        images = data.get("images") or []
+    if not images or not isinstance(images[0], str):
+        raise RuntimeError("the image machine answered without a picture")
+    b64 = images[0].split(",", 1)[1] if images[0].startswith("data:") else images[0]
+    return base64.b64decode(b64)
+
+
+def save(path: Path, picture: bytes) -> Path:
+    kind = next((ext for magic, ext in FORMATS.items() if picture.startswith(magic)), "")
+    if not kind:
+        raise RuntimeError("the image machine sent something that isn't a picture")
+    if path.suffix.lower() not in ((".jpg", ".jpeg") if kind == ".jpg" else (kind,)):
+        path = path.with_suffix(kind)   # never a .png that is really a JPEG
+        if path.exists():
+            raise Refused(f"{path} is there already. Choose a new name.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "xb") as fh:   # "x": never over a file that appeared meanwhile
+        fh.write(picture)
+    return path
+
+
+def make_image(args: dict) -> str:
+    path = target(str(args.get("save_as") or ""))
+    started = time.monotonic()
+    path = save(path, draw(args))
+    took = time.monotonic() - started
+    return (f"Saved {path} ({size(args.get('width'))}x{size(args.get('height'))}, {path.stat().st_size // 1024} KB, "
+            f"{took:.0f} s on {urllib.parse.urlsplit(machine()[0]).hostname}).")
+
+
+def call(args: dict) -> dict:
+    try:
+        return {"content": [{"type": "text", "text": make_image(args)}]}
+    except Refused as exc:
+        text = str(exc)
+    except urllib.error.HTTPError as exc:
+        text = f"The image machine said no (HTTP {exc.code}). No picture was made."
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        reason = getattr(exc, "reason", exc)
+        text = (f"The image machine didn't answer ({type(reason).__name__}): it may be off, asleep or still loading. "
+                "No picture was made.")
+    except Exception as exc:  # noqa: BLE001
+        text = f"No picture was made: {exc}."
+    return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+def reply(msg_id, result=None, error=None):
+    msg = {"jsonrpc": "2.0", "id": msg_id}
+    msg["error" if error else "result"] = error or result
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        method, msg_id = msg.get("method"), msg.get("id")
+        if msg_id is None:  # a notification (e.g. notifications/initialized): no reply
+            continue
+        if method == "initialize":
+            version = (msg.get("params") or {}).get("protocolVersion", "2025-06-18")
+            reply(msg_id, {"protocolVersion": version, "capabilities": {"tools": {}},
+                           "serverInfo": {"name": "ithaca-home-image", "version": "1.0.0"}})
+        elif method == "tools/list":
+            reply(msg_id, {"tools": [TOOL]})
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            if params.get("name") != "make_image":
+                reply(msg_id, error={"code": -32602, "message": "Unknown tool"})
+                continue
+            reply(msg_id, call(params.get("arguments") or {}))
+        elif method == "ping":
+            reply(msg_id, {})
+        else:
+            reply(msg_id, error={"code": -32601, "message": f"Method not found: {method}"})
+
+
+if __name__ == "__main__":
+    main()

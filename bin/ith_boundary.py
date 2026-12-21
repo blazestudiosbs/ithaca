@@ -15,8 +15,9 @@ the last rule that matches decides. They are built in four layers:
 
 So programs are allowed by their arguments, not just their names: `git diff` runs, `git -c core.pager=… diff`
 asks; `find . -name x` runs, `find . -exec …` asks. Nothing here is ever denied outright except tools that
-would leave your machines (web search, image generation) and OpenCode's JavaScript runner: an ask is answered
-by you, on screen or by voice.
+would leave your machines (web search, OpenCode's own image generation) and OpenCode's JavaScript runner: an ask is answered
+by you, on screen or by voice. Pictures come from your own image machine instead (home-image, ith-mcp-image),
+which runs by itself: it only writes a new file inside a project.
 """
 from __future__ import annotations
 
@@ -94,5 +95,6 @@ def rules() -> list[dict]:
     out += [rule("external_directory", "*", "ask")]
     out += [rule("webfetch", "*", "ask")]
     out += [rule(a, "*", "deny") for a in ("websearch", "generate_image", "execute")]
-    out += [rule(a, "*", "allow") for a in ("glob", "grep", "question", "subagent", "skill", "home-status_*")]
+    out += [rule(a, "*", "allow") for a in ("glob", "grep", "question", "subagent", "skill", "home-status_*",
+                                     "home-image_*")]
     return out
