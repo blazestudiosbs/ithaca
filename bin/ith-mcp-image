@@ -128,9 +128,29 @@ def post(url: str, body: dict) -> dict:
         return json.load(response)
 
 
+def free_gpu(base: str) -> None:
+    """When the image machine is also the laptop whose Ollama Ithaca uses (ITHACA_OLLAMA_URL), ask Ollama to let go of
+    the GPU first: it keeps its coding model loaded for hours, and an 8 GB card can't hold both. Ollama loads it
+    again by itself on its next request (about 10 s). Best effort: a failure here never stops the picture."""
+    ollama = os.environ.get("ITHACA_OLLAMA_URL", "").strip().rstrip("/")
+    if not URL.match(ollama) or urllib.parse.urlsplit(ollama).hostname != urllib.parse.urlsplit(base).hostname:
+        return
+    try:
+        with urllib.request.urlopen(ollama + "/api/ps", timeout=5) as response:
+            loaded = [m.get("name") for m in json.load(response).get("models") or [] if isinstance(m, dict)]
+        for name in loaded:
+            if name:
+                body = json.dumps({"model": name, "keep_alive": 0}).encode()
+                urllib.request.urlopen(urllib.request.Request(ollama + "/api/generate", data=body, method="POST",
+                                                              headers={"Content-Type": "application/json"}), timeout=30).close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def draw(args: dict) -> bytes:
     """Asks the image machine for one picture and returns its bytes (PNG, JPEG or WebP)."""
     base, api = machine()
+    free_gpu(base)
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         raise Refused("Give a prompt: what to draw.")

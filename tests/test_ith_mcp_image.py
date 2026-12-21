@@ -24,9 +24,23 @@ class Fake(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):   # Ollama's /api/ps on the same machine
+        data = json.dumps({"models": [{"name": "qwen3.5:9b"}]}).encode()
+        Fake.seen.append((self.path, None, None))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Fake.seen.append((self.path, body, self.headers.get("Authorization")))
+        if self.path == "/api/generate":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+            return
         if Fake.status != 200:
             self.send_response(Fake.status)
             self.end_headers()
@@ -104,6 +118,19 @@ class MakeImage(unittest.TestCase):
         self.assertFalse(error, text)
         path, body, auth = Fake.seen[0]
         self.assertEqual((path, body["size"], body["response_format"], auth), ("/v1/images/generations", "1024x1024", "b64_json", None))
+
+    def test_lets_ollama_go_of_the_gpu_on_the_same_machine(self):
+        error, text = self.make(env={"ITHACA_OLLAMA_URL": self.url},
+                                prompt="x", save_as="site/a.png")
+        self.assertFalse(error, text)
+        self.assertEqual([(p, b) for p, b, _ in Fake.seen[:2]],
+                         [("/api/ps", None), ("/api/generate", {"model": "qwen3.5:9b", "keep_alive": 0})])
+        self.assertEqual(Fake.seen[2][0], "/sdapi/v1/txt2img")
+
+    def test_leaves_ollama_alone_on_another_machine(self):
+        error, text = self.make(env={"ITHACA_OLLAMA_URL": "http://192.0.2.1:11434"}, prompt="x", save_as="site/a.png")
+        self.assertFalse(error, text)
+        self.assertEqual([p for p, _, _ in Fake.seen], ["/sdapi/v1/txt2img"])
 
     def test_a_jpeg_is_saved_as_jpg(self):
         Fake.picture = JPEG

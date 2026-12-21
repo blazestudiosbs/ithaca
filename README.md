@@ -174,7 +174,10 @@ Optional:
   Mac) and the agent gets a `make_image` tool (`bin/ith-mcp-image`): "draw a hero image for the site" saves a new
   picture inside the project, and the agent can open it to check it. `ITHACA_IMAGE_API` is `sdapi` (the
   AUTOMATIC1111 form, default) or `openai` (`/v1/images/generations`); a key, if the server wants one, goes in
-  `data/etc/image_key`. Pictures are only written inside the projects folder, never over an existing file.
+  `data/etc/image_key`. Pictures are only written inside the projects folder, never over an existing file. When the
+  image machine is the laptop whose Ollama is `ITHACA_OLLAMA_URL`, Ollama is asked to unload its models first (an 8 GB
+  GPU can't hold both); it loads them again on its next request. Command Center sets the laptop up with
+  `scripts/msi/msi.sh image-setup` and `image-link`.
 
 - **Answer by voice**: with a dashboard that speaks (Command Center's Hands-free page), the agent's questions and
   permission asks, and turns that took a while, are read out on your phone, and you answer out loud. Set
