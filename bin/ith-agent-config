@@ -200,6 +200,9 @@ def build(cfg: dict) -> dict:
     cfg["permissions"] = ith_boundary.rules()
     cfg["instructions"] = [r for r in RULES if os.path.exists(r)]
     cfg["mcp"] = {"home-status": {"type": "local", "command": ["/opt/ithaca/bin/ith-mcp-status"], "enabled": True}}
+    if URL.match(os.environ.get("ITHACA_IMAGE_URL", "").strip()):
+        # Pictures from your own image machine (ith-mcp-image); with no machine set the tool isn't offered at all.
+        cfg["mcp"]["home-image"] = {"type": "local", "command": ["/opt/ithaca/bin/ith-mcp-image"], "enabled": True}
     cfg.pop("share", None)
     cfg["share"] = "disabled"
     return cfg

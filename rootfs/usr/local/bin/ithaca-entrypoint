@@ -11,7 +11,7 @@ mkdir -p /run/ithaca
 chmod 644 /run/ithaca/env
 # Ithaca web's sign-in token (ith-web): made once, kept in the mounted folder so your devices stay signed in.
 [ -s /etc/ithaca/web_token ] || ( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/ithaca/web_token )
-for secret in slack_webhook status_token events_token web_token; do   # private files: yours only
+for secret in slack_webhook status_token events_token web_token image_key; do   # private files: yours only
   [ -f "/etc/ithaca/$secret" ] && chown "$user:$user" "/etc/ithaca/$secret" && chmod 600 "/etc/ithaca/$secret"
 done
 
