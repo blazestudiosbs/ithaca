@@ -70,11 +70,11 @@ class Config(unittest.TestCase):
         self.assertEqual(mac["options"]["baseURL"], "http://127.0.0.1:9/v1")
         self.assertEqual(mac["options"]["apiKey"], "{file:/nonexistent/key}")   # the key itself is never copied in
         self.assertTrue(mac["models"]["home"]["tool_call"])
-        # compaction summaries go to the same model with thinking off (thinking used up the summary's whole budget)
-        quick = mac["models"]["home-quick"]
-        self.assertEqual(quick["options"], {"chat_template_kwargs": {"enable_thinking": False}})
-        self.assertEqual(quick["limit"], mac["models"]["home"]["limit"])
-        self.assertEqual(cfg["agent"]["compaction"], {"model": "mac/home-quick"})
+        # no fixed compaction model: each session is summarised on its own machine; the plugin turns thinking off
+        self.assertEqual(list(mac["models"]), ["home"])
+        self.assertNotIn("agent", cfg)
+        self.assertEqual([Path(p).name for p in cfg["plugins"]], ["own-mac-summaries"])
+        self.assertTrue((Path(cfg["plugins"][0]) / "index.js").is_file())
         self.assertNotIn("options", mac["models"]["home"])   # ordinary turns keep thinking
         self.assertTrue(cfg["permissions"])
         self.assertEqual(oct((Path(self.tmp.name) / "opencode" / "opencode.json").stat().st_mode & 0o777), "0o600")
@@ -91,6 +91,16 @@ class Config(unittest.TestCase):
         self.assertNotIn("permission", cfg)
         self.assertEqual(cfg["model"], "mac/home")
         self.assertEqual(cfg["theme"], "x")
+
+    def test_an_earlier_fixed_summary_model_is_dropped(self):
+        path = Path(self.tmp.name) / "opencode" / "opencode.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"agent": {"compaction": {"model": "mac/home-quick"}, "mine": {"mode": "primary"}},
+                                    "plugins": ["/old/own-mac-summaries", "my-plugin"]}))
+        self.config()
+        cfg = self.written()
+        self.assertEqual(cfg["agent"], {"mine": {"mode": "primary"}})
+        self.assertEqual([Path(p).name for p in cfg["plugins"]], ["my-plugin", "own-mac-summaries"])
 
     def test_a_gone_machine_never_leaves_a_hosted_default(self):
         path = Path(self.tmp.name) / "opencode" / "opencode.json"
