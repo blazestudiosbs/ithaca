@@ -31,6 +31,8 @@ CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.
 PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "opencode", "opencode.json")
 KEY_FILE = os.environ.get("ITHACA_MODEL_KEY_FILE", "/etc/ithaca/model_key")
 RULES = ["/opt/ithaca/config/opencode/QWEN.md", "/opt/ithaca/config/agent/ithaca.md"]
+SUMMARIES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                         "config", "opencode", "plugins", "own-mac-summaries")
 URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?/?$")
 CONTEXT, OUTPUT = 49152, 16384  # a Mac's 64k context is shared by its slots: leave room for a second window.
 # OUTPUT is also the ceiling for OpenCode's compaction summary, which Qwen thinks through first: 8192 ran out
@@ -89,33 +91,20 @@ def provider_for(url: str, kind: str) -> str:
     return next((m["id"] for m in machines() if m["url"] == url and m["kind"] == kind), "")
 
 
-QUICK = "home-quick"   # the same model with thinking off, for OpenCode's compaction summaries only
-
-
-def quick(model: dict, label: str) -> dict:
-    """The model with thinking switched off. Qwen thinks before writing a compaction summary and could spend the
-    whole output budget on that (16k tokens of thinking, no summary), so long sessions stopped with "Compaction
-    summary reached the output token limit". llama-server takes chat_template_kwargs per request."""
-    out = {k: v for k, v in model.items() if k not in ("name", "options")}
-    out.update(name=f"Qwen on {label}, no thinking (summaries)", tool_call=True,
-               options={"chat_template_kwargs": {"enable_thinking": False}})
-    return out
-
-
 def llama_provider(machine: dict, label: str, before: dict | None = None) -> dict:
     p = props(machine["url"])
     old = ((before or {}).get("models") or {}).get("home")
     if not p and isinstance(old, dict):   # asleep or paused: keep what it said last time, so nothing reloads for it
         return {"npm": "@ai-sdk/openai-compatible", "name": label,
                 "options": {"baseURL": machine["url"] + "/v1", "apiKey": "{file:" + KEY_FILE + "}"},
-                "models": {"home": {**old, "tool_call": True}, QUICK: quick(old, label)}}
+                "models": {"home": {**old, "tool_call": True}}}
     n_ctx = (p.get("default_generation_settings") or {}).get("n_ctx") or p.get("n_ctx") or 65536
     model = {"name": f"Qwen on {label}", "tool_call": True, "limit": {"context": min(CONTEXT, int(n_ctx)), "output": OUTPUT}}
     if (p.get("modalities") or {}).get("vision"):
         model.update(attachment=True, modalities={"input": ["text", "image"], "output": ["text"]})
     return {"npm": "@ai-sdk/openai-compatible", "name": label,
             "options": {"baseURL": machine["url"] + "/v1", "apiKey": "{file:" + KEY_FILE + "}"},
-            "models": {"home": model, QUICK: quick(model, label)}}
+            "models": {"home": model}}
 
 
 def ollama_provider(machine: dict, label: str, before: dict | None = None) -> dict:
@@ -180,18 +169,14 @@ def build(cfg: dict) -> dict:
     for key in ("model", "small_model"):
         if str(cfg.get(key, "")).split("/")[0] not in providers:
             cfg.pop(key, None)   # a machine that's gone: never let OpenCode fall back to a hosted model
-    # Compaction summaries on a Mac's model with thinking off (the default Mac's, else the first one).
+    # No compaction model: a session is then summarised on the machine it runs on, which already holds the
+    # conversation. One fixed Mac for every summary made two long sessions push each other out of its memory.
+    # The plugin turns thinking off for those summaries.
     agents = dict(cfg.get("agent") or {})
-    compaction = {k: v for k, v in (agents.get("compaction") or {}).items() if k != "model"}
-    mac = str(cfg.get("model", "")).split("/")[0]
-    if QUICK not in ((providers.get(mac) or {}).get("models") or {}):
-        mac = next((p for p, v in providers.items() if QUICK in (v.get("models") or {})), "")
-    if mac:
-        compaction["model"] = f"{mac}/{QUICK}"
+    compaction = {k: v for k, v in (agents.pop("compaction", None) or {}).items() if k != "model"}
     if compaction:
         agents["compaction"] = compaction
-    else:
-        agents.pop("compaction", None)
+    cfg["plugins"] = [p for p in cfg.get("plugins") or [] if not str(p).endswith("/own-mac-summaries")] + [SUMMARIES]
     if agents:
         cfg["agent"] = agents
     else:
